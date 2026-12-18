@@ -105,9 +105,22 @@ RUN ./configure \
     make install
 
 # PEAR/PECL bootstrap
-RUN wget -q https://pear.php.net/go-pear.phar && \
+# go-pear.phar comes from the official pear/pearweb_phars repository at a
+# pinned commit, checked against a pinned sha256. Do not use
+# https://pear.php.net/go-pear.phar: on 2026-12-18 it returned HTTP 200 with
+# an empty body, and the build then continued without PEAR.
+# Bundles PEAR 1.10.18, Archive_Tar 1.6.0, Console_Getopt 1.4.3,
+# Structures_Graph 1.2.0, XML_Util 1.4.5.
+ARG GO_PEAR_COMMIT=72aa5f771f56aaf826641b21159453f993e44450
+ARG GO_PEAR_SHA256=a58fbbefa22ba9b4883ab1dfca4745447e1759f3a587dd41df1b91d931e6df73
+RUN set -eu && \
+    wget -q -O go-pear.phar "https://raw.githubusercontent.com/pear/pearweb_phars/${GO_PEAR_COMMIT}/go-pear.phar" && \
+    test -s go-pear.phar && \
+    echo "${GO_PEAR_SHA256}  go-pear.phar" | sha256sum -c - && \
     /usr/local/php8.4/bin/php go-pear.phar && \
-    rm -f go-pear.phar
+    rm -f go-pear.phar && \
+    test -x /usr/local/php8.4/bin/pecl && \
+    /usr/local/php8.4/bin/pecl version
 
 # Standard symlinks
 RUN ln -sf /usr/local/php8.4/bin/php        /usr/local/bin/php && \
