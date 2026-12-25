@@ -618,7 +618,7 @@ Mirrors `ubuntu:24.04`, `25.10`, `26.04` from Docker Hub to `ghcr.io/smol-kitten
 
 ### `build.yml` — Full Build Pipeline
 
-Triggers: push to `main`, weekly Sunday 04:00 UTC, manual dispatch.
+Triggers: push to `main` that changes a build input (`Dockerfile_prep_base`, `_nginx`, `_static`, `_bun`, `src/`, `.dockerignore` or this workflow), weekly Sunday 04:00 UTC, manual dispatch.
 
 1. **resolve-php-version** — fetches latest PHP 8.4.x from php.net API (override via `php_version_override` input)
 2. **build-builder** — builds `prep_base` images (3 Ubuntu versions, `max-parallel: 3`)
