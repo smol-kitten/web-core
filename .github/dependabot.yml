@@ -8,7 +8,7 @@ updates:
   schedule:
     interval: weekly
     day: monday
-    time: "03:30"
+    time: "00:45"
     timezone: Europe/Berlin
   labels:
   - dependencies
