@@ -7,7 +7,7 @@
 # 6. Clean up untagged container versions
 #
 # Triggers:
-#   push to main  — always run full build
+#   push to main  — full build, only when a file that goes into an image (or this workflow) changed
 #   weekly Sunday — always run full build (new PHP releases, fresh base layers)
 #
 # Base image hierarchy:
@@ -20,6 +20,17 @@ name: Build Docker Images
 on:
   push:
     branches: [ main ]
+    # Only what the images are built from. A push that changes none of these (README, dependabot.yml,
+    # another workflow) used to rebuild everything: 2 h 22 min for one line on 2026-12-25.
+    # A new Dockerfile must be added here; the weekly run and workflow_dispatch have no path filter.
+    paths:
+      - 'Dockerfile_prep_base'
+      - 'Dockerfile_nginx'
+      - 'Dockerfile_static'
+      - 'Dockerfile_bun'
+      - 'src/**'
+      - '.dockerignore'
+      - '.github/workflows/build.yml'
   schedule:
     - cron: '36 4 * * 0'  # Weekly Sunday 04:00 UTC – full rebuild
   workflow_dispatch:
