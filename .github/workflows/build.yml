@@ -13,7 +13,8 @@
 # Base image hierarchy:
 #   monthly-base.yml → ubuntu-base (GHCR mirror of Docker Hub ubuntu)
 #   build.yml weekly → prep_base  (PHP compiled from source, built on ubuntu-base)
-#   security-update.yml daily → runtime images (apt security patches, built on ubuntu-base)
+#   security-update.yml daily → runtime images (apt security patches, built on ubuntu-base);
+#                               rebuilds only images whose base digest or package set changed
 
 name: Build Docker Images
 
@@ -198,6 +199,19 @@ jobs:
           } >> "$GITHUB_OUTPUT"
         shell: bash
 
+      # Pin the base images to a digest and write them into the image labels. The daily security
+      # update compares these labels with the registry and rebuilds only on a difference
+      # (.github/scripts/rebuild-decision.sh); an image without them is rebuilt every day.
+      - name: Resolve base image digests
+        id: base
+        run: |
+          O="ghcr.io/${{ github.repository_owner }}"
+          UBUNTU=$(docker buildx imagetools inspect "$O/ubuntu-base:${{ matrix.version }}" --format '{{.Manifest.Digest}}')
+          echo "ubuntu=$UBUNTU" >> "$GITHUB_OUTPUT"
+          BUILDER=$(docker buildx imagetools inspect "$O/prep_base:${{ matrix.version }}" --format '{{.Manifest.Digest}}')
+          echo "builder=$BUILDER" >> "$GITHUB_OUTPUT"
+        shell: bash
+
       - name: Ensure buildx cache directory
         run: |
           sudo mkdir -p "/home/runner/.cache/buildx/nginx-${{ matrix.version }}"
@@ -211,9 +225,12 @@ jobs:
           push: true
           pull: true
           tags: ${{ steps.meta.outputs.image_tag }}
+          labels: |
+            webcore.base.digest=${{ steps.base.outputs.ubuntu }}
+            webcore.builder.digest=${{ steps.base.outputs.builder }}
           build-args: |
-            BUILDER_IMAGE=ghcr.io/${{ github.repository_owner }}/prep_base:${{ matrix.version }}
-            UBUNTU_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base:${{ matrix.version }}
+            BUILDER_IMAGE=ghcr.io/${{ github.repository_owner }}/prep_base@${{ steps.base.outputs.builder }}
+            UBUNTU_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base@${{ steps.base.outputs.ubuntu }}
             INSTALL_IMAGICK=${{ steps.meta.outputs.imagick }}
             INSTALL_REDIS=${{ steps.meta.outputs.redis }}
             INSTALL_MEMCACHED=${{ steps.meta.outputs.memcached }}
@@ -264,6 +281,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # Pin the base image to a digest and write it into the image labels. The daily security
+      # update compares these labels with the registry and rebuilds only on a difference
+      # (.github/scripts/rebuild-decision.sh); an image without them is rebuilt every day.
+      - name: Resolve base image digest
+        id: base
+        run: |
+          O="ghcr.io/${{ github.repository_owner }}"
+          UBUNTU=$(docker buildx imagetools inspect "$O/ubuntu-base:${{ matrix.version }}" --format '{{.Manifest.Digest}}')
+          echo "ubuntu=$UBUNTU" >> "$GITHUB_OUTPUT"
+        shell: bash
       - name: Ensure buildx cache directory
         run: |
           sudo mkdir -p /home/runner/.cache/buildx/static-${{ matrix.version }}
@@ -276,7 +303,8 @@ jobs:
           push: true
           pull: true
           tags: ghcr.io/${{ github.repository_owner }}/static:${{ matrix.version }}
-          build-args: UBUNTU_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base:${{ matrix.version }}
+          labels: webcore.base.digest=${{ steps.base.outputs.ubuntu }}
+          build-args: UBUNTU_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base@${{ steps.base.outputs.ubuntu }}
           cache-from: type=local,src=/home/runner/.cache/buildx/static-${{ matrix.version }}
           cache-to:   type=local,dest=/home/runner/.cache/buildx/static-${{ matrix.version }},mode=max
 
@@ -298,6 +326,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # Pin the base image to a digest and write it into the image labels. The daily security
+      # update compares these labels with the registry and rebuilds only on a difference
+      # (.github/scripts/rebuild-decision.sh); an image without them is rebuilt every day.
+      - name: Resolve base image digest
+        id: base
+        run: |
+          O="ghcr.io/${{ github.repository_owner }}"
+          UBUNTU=$(docker buildx imagetools inspect "$O/ubuntu-base:24.04" --format '{{.Manifest.Digest}}')
+          echo "ubuntu=$UBUNTU" >> "$GITHUB_OUTPUT"
+        shell: bash
       - name: Ensure buildx cache directory
         run: |
           sudo mkdir -p /home/runner/.cache/buildx/bun
@@ -309,7 +347,8 @@ jobs:
           file: ./Dockerfile_bun
           push: true
           tags: ghcr.io/${{ github.repository_owner }}/bun:latest
-          build-args: UBUNTU_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base:24.04
+          labels: webcore.base.digest=${{ steps.base.outputs.ubuntu }}
+          build-args: UBUNTU_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base@${{ steps.base.outputs.ubuntu }}
           cache-from: type=local,src=/home/runner/.cache/buildx/bun
           cache-to:   type=local,dest=/home/runner/.cache/buildx/bun,mode=max
 

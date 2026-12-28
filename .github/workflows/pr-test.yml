@@ -54,6 +54,17 @@ jobs:
           dockerfile: Dockerfile_bun
 
   # ------------------------------------------------------------------
+  # Decision step of the daily security update (which images are rebuilt):
+  # decision table + whole script against a fake registry. No docker, no network.
+  # ------------------------------------------------------------------
+  test-rebuild-decision:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test rebuild-decision.sh
+        run: bash .github/scripts/test-rebuild-decision.sh
+
+  # ------------------------------------------------------------------
   # Check whether the cached prep_base image exists in the registry.
   # The runtime build jobs depend on it; if it hasn't been built yet
   # (build.yml only runs on push to main) we skip rather than fail.

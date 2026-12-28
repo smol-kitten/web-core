@@ -6,10 +6,21 @@
 # Uses ubuntu-base from GHCR (mirrored monthly by monthly-base.yml) so
 # the runtime base layer is always from our own registry, never Docker Hub.
 #
-# nginx: only the variants that fleet repos use are rebuilt daily (5 variants
-# x 3 Ubuntu versions = 15 images). The full set of 96 is rebuilt weekly by
-# build.yml (Sunday). All 96 daily wrote ~340 GiB a day to the runner SSDs
-# (measured 2026-11-10). To get a variant rebuilt daily, add it to `variant`.
+# nginx: only the variants that fleet repos use are in the daily list (5 variants
+# x 3 Ubuntu versions = 15 images). The full set of 96 wrote ~340 GiB a day to the runner SSDs
+# (measured 2026-11-10). To get a variant into the daily list, add it to NGINX_VARIANTS.
+#
+# Compare first, build after: the "decide" job asks the registry, per published image, whether a
+# rebuild would change anything (.github/scripts/rebuild-decision.sh). An image is rebuilt when
+#   - its ubuntu-base or prep_base digest differs from the one it was built on, or
+#   - "apt-get dist-upgrade" inside the published image would install or upgrade a package, or
+#   - it is older than 8 days, has no digest labels, or any of these checks fails.
+# It is skipped only when all checks pass. A day without a new base image and without a package
+# update for an image builds nothing for it (was: 19 image builds every day).
+# If the decision step itself breaks, the workflow rebuilds everything, as before.
+#
+# Manual run (workflow_dispatch): dry_run = print the decision table, build nothing;
+# force = rebuild all images.
 #
 # No build cache here on purpose: a cache hit on the apt layers would make the
 # daily rebuild a no-op. The local cache was exported by every job and never
@@ -19,8 +30,19 @@ name: Daily Security Update
 
 on:
   schedule:
-    - cron: '49 2 * * *'  # Daily 02:00 UTC
+    - cron: '49 2 * * *'  # Daily 02:49 UTC
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only print which images would be rebuilt; build and push nothing'
+        type: boolean
+        required: false
+        default: false
+      force:
+        description: 'Rebuild every image, whatever the decision step says'
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: '${{ github.workflow }}-${{ github.ref }}'
@@ -32,7 +54,53 @@ env:
   DOCKER_BUILD_RECORD_RETENTION_DAYS: ${{ startsWith(github.ref, 'refs/tags/') && 30 || (github.event_name == 'pull_request' && 3 || 7) }}
 
 jobs:
+  # ------------------------------------------------------------------
+  # Which images need a rebuild today? Builds nothing, pushes nothing.
+  # ------------------------------------------------------------------
+  decide:
+    runs-on: self-hosted
+    outputs:
+      nginx: ${{ steps.fallback.outputs.nginx || steps.decision.outputs.nginx }}
+      static: ${{ steps.fallback.outputs.static || steps.decision.outputs.static }}
+      bun: ${{ steps.fallback.outputs.bun || steps.decision.outputs.bun }}
+    env:
+      OWNER: ${{ github.repository_owner }}
+      VERSIONS: '24.04 25.10 26.04'
+      # Tag suffix without the leading dash; flag order as in build.yml
+      # (imagick, redis, memcached, ssh2, cron). "plain" = no extension.
+      NGINX_VARIANTS: 'plain imagick cron imagick-cron redis-memcached-cron'
+      BUN_BASE_VERSION: '24.04'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide which images to rebuild
+        id: decision
+        # A broken decision must not mean "no rebuild": the next step then rebuilds everything.
+        continue-on-error: true
+        env:
+          FORCE: ${{ inputs.force && 'true' || 'false' }}
+        run: bash .github/scripts/rebuild-decision.sh
+
+      - name: Decision failed - rebuild everything
+        id: fallback
+        if: steps.decision.outcome == 'failure'
+        env:
+          FORCE: 'true'
+        run: |
+          echo "::warning::rebuild-decision.sh failed; rebuilding every image (see the step above)"
+          bash .github/scripts/rebuild-decision.sh
+
   rebuild-nginx:
+    name: rebuild-nginx (${{ matrix.version }}, ${{ matrix.variant }})
+    needs: decide
+    if: ${{ !inputs.dry_run && needs.decide.outputs.nginx != '[]' }}
     runs-on: self-hosted
     strategy:
       fail-fast: false
@@ -40,10 +108,8 @@ jobs:
       # tripped the mari-gate EMERGENCY valve (2026-10-18 09:10-09:36Z, load1 up to 41).
       max-parallel: 2
       matrix:
-        version: [ "24.04", "25.10", "26.04" ]
-        # Tag suffix without the leading dash; flag order as in build.yml
-        # (imagick, redis, memcached, ssh2, cron). "plain" = no extension.
-        variant: [ "plain", "imagick", "cron", "imagick-cron", "redis-memcached-cron" ]
+        # Entries from the decide job: version, variant, tag, base_ref, base_digest, builder_ref, builder_digest
+        include: ${{ fromJSON(needs.decide.outputs.nginx) }}
     continue-on-error: ${{ matrix.version == '25.10' || matrix.version == '26.04' }}
     steps:
       - uses: actions/checkout@v7
@@ -64,15 +130,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build image tag
+      - name: Feature flags from the variant name
         id: meta
         run: |
           VARIANT="${{ matrix.variant }}"
-          TAG=""
-          [ "$VARIANT" != "plain" ] && TAG="-${VARIANT}"
           flag() { case "-${VARIANT}-" in *"-$1-"*) echo true ;; *) echo false ;; esac; }
           {
-            echo "image_tag=ghcr.io/${{ github.repository_owner }}/nginx:${{ matrix.version }}${TAG}"
             echo "imagick=$(flag imagick)"
             echo "redis=$(flag redis)"
             echo "memcached=$(flag memcached)"
@@ -81,35 +144,23 @@ jobs:
           } >> "$GITHUB_OUTPUT"
         shell: bash
 
-      # Skip versions whose prep_base builder has not been published to GHCR
-      # yet (e.g. a newly-added Ubuntu release). Without this guard buildx
-      # fails the daily run with "manifest unknown" when FROM prep_base:<ver>
-      # cannot be resolved.
-      - name: Check prep_base availability
-        id: prep
-        run: |
-          IMAGE="ghcr.io/${{ github.repository_owner }}/prep_base:${{ matrix.version }}"
-          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
-            echo "available=true"  >> "$GITHUB_OUTPUT"
-            echo "$IMAGE found — rebuilding"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "$IMAGE not in registry (run build.yml first) — skipping ${{ matrix.version }}"
-          fi
-        shell: bash
-
+      # Both base images are pinned to the digests the decide job read, and those digests are
+      # written into the image as labels: tomorrow's decision compares them with the registry.
+      # (A version without a published prep_base never gets here: the decide job skips it.)
       - name: Rebuild nginx image with latest OS patches
-        if: steps.prep.outputs.available == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile_nginx
           push: true
           pull: true
-          tags: ${{ steps.meta.outputs.image_tag }}
+          tags: ${{ matrix.tag }}
+          labels: |
+            webcore.base.digest=${{ matrix.base_digest }}
+            webcore.builder.digest=${{ matrix.builder_digest }}
           build-args: |
-            BUILDER_IMAGE=ghcr.io/${{ github.repository_owner }}/prep_base:${{ matrix.version }}
-            UBUNTU_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base:${{ matrix.version }}
+            BUILDER_IMAGE=${{ matrix.builder_ref }}
+            UBUNTU_IMAGE=${{ matrix.base_ref }}
             INSTALL_IMAGICK=${{ steps.meta.outputs.imagick }}
             INSTALL_REDIS=${{ steps.meta.outputs.redis }}
             INSTALL_MEMCACHED=${{ steps.meta.outputs.memcached }}
@@ -118,11 +169,14 @@ jobs:
 
   # Daily rebuild of static/SPA images (OS security patches)
   rebuild-static:
+    name: rebuild-static (${{ matrix.version }})
+    needs: decide
+    if: ${{ !inputs.dry_run && needs.decide.outputs.static != '[]' }}
     runs-on: self-hosted
     strategy:
       fail-fast: false
       matrix:
-        version: [ "24.04", "25.10", "26.04" ]
+        include: ${{ fromJSON(needs.decide.outputs.static) }}
     continue-on-error: ${{ matrix.version == '25.10' || matrix.version == '26.04' }}
     steps:
       - uses: actions/checkout@v7
@@ -143,12 +197,19 @@ jobs:
           file: ./Dockerfile_static
           push: true
           pull: true
-          tags: ghcr.io/${{ github.repository_owner }}/static:${{ matrix.version }}
-          build-args: UBUNTU_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base:${{ matrix.version }}
+          tags: ${{ matrix.tag }}
+          labels: webcore.base.digest=${{ matrix.base_digest }}
+          build-args: UBUNTU_IMAGE=${{ matrix.base_ref }}
 
   # Daily rebuild of Bun image (OS security patches)
   rebuild-bun:
+    name: rebuild-bun
+    needs: decide
+    if: ${{ !inputs.dry_run && needs.decide.outputs.bun != '[]' }}
     runs-on: self-hosted
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.decide.outputs.bun) }}
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -168,12 +229,15 @@ jobs:
           file: ./Dockerfile_bun
           push: true
           pull: true
-          tags: ghcr.io/${{ github.repository_owner }}/bun:latest
-          build-args: UBUNTU_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base:24.04
+          tags: ${{ matrix.tag }}
+          labels: webcore.base.digest=${{ matrix.base_digest }}
+          build-args: UBUNTU_IMAGE=${{ matrix.base_ref }}
 
-  # Scan after rebuild
+  # Scan the published images every day, also when nothing was rebuilt or a build leg failed
+  # (with plain "needs" one failed leg skipped the scan, e.g. 2026-12-23 and 2026-12-28).
   scan-images:
     needs: [ rebuild-nginx, rebuild-static, rebuild-bun ]
+    if: ${{ !cancelled() }}
     runs-on: self-hosted
     strategy:
       fail-fast: false
