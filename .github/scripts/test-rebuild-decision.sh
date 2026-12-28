@@ -84,11 +84,18 @@ key() { echo "${1//[\/:]/_}"; }
 echo "$*" >> "$FIX/calls"
 if [ "$1 $2 $3" = "buildx imagetools inspect" ]; then
   case "$6" in
-    *Manifest.Digest*) cat "$FIX/digest/$(key "$4")" 2>/dev/null || exit 1 ;;
+    *Manifest.Digest*)
+      f="$FIX/digest/$(key "$4")"
+      if [ ! -e "$FIX/digest" ]; then echo "ERROR: registry unreachable" >&2; exit 1      # outage
+      elif [ ! -e "$f" ]; then echo "ERROR: $4: not found" >&2; exit 1                    # no such tag
+      elif [ "$(cat "$f")" = "UNREADABLE" ]; then echo "ERROR: 503 Service Unavailable" >&2; exit 1
+      else cat "$f"; fi ;;
     *)                 cat "$FIX/config/$(key "$4")" 2>/dev/null || exit 1 ;;
   esac
 elif [ "$1" = "run" ]; then
   for a in "$@"; do case "$a" in reg.test/*) cat "$FIX/apt/$(key "$a")" 2>/dev/null || exit 1 ;; esac; done
+elif [ "$1" = "rmi" ]; then
+  exit 0
 else
   exit 1
 fi
@@ -166,23 +173,39 @@ check "image without labels (built before this change): rebuild" "reg.test/o/ngi
 fixture; sed -i "s/$now/$old/" "$FIX/config/reg.test_o_bun_latest"; run
 check "image older than the limit: rebuild" "reg.test/o/bun:latest" "$(tags bun)"
 
-fixture; rm "$FIX/digest/reg.test_o_ubuntu-base_26.04"; run
+fixture; echo UNREADABLE > "$FIX/digest/reg.test_o_ubuntu-base_26.04"; run
 check "ubuntu-base digest not resolvable: rebuild attempt, tag reference as fallback" \
   "reg.test/o/static:26.04 reg.test/o/ubuntu-base:26.04 unknown" \
   "$(field static "' '.join(m[0][k] for k in ('tag','base_ref','base_digest'))")"
 
+fixture; echo UNREADABLE > "$FIX/digest/reg.test_o_prep_base_26.04"; run
+check "prep_base cannot be read (registry error): its nginx images are rebuilt, never skipped" \
+  "reg.test/o/nginx:26.04 reg.test/o/nginx:26.04-imagick" "$(tags nginx)"
+check "prep_base cannot be read: tag reference as fallback, label 'unknown'" \
+  "reg.test/o/prep_base:26.04 unknown" "$(field nginx "' '.join(m[0][k] for k in ('builder_ref','builder_digest'))")"
+
 fixture; rm "$FIX/digest/reg.test_o_prep_base_26.04"; run
-check "prep_base never published: nginx of that version skipped as before, rest unchanged" \
+check "prep_base tag does not exist ('not found'): nginx of that version skipped, rest unchanged" \
   "TOTAL rebuild=0 skip=7" "$(total)"
-check "prep_base never published: reason is printed" 2 "$(grep -c 'skip prep_base:26.04 not in the registry' <<<"$log")"
+check "prep_base tag does not exist: reason is printed" 2 "$(grep -c 'skip prep_base:26.04 does not exist in the registry' <<<"$log")"
+
+fixture; rm "$FIX/digest/reg.test_o_prep_base_26.04"; FORCE=true run
+check "prep_base tag does not exist, force: rebuilt all the same" "TOTAL rebuild=7 skip=0" "$(total)"
+
+# Registry outage, no FORCE: nothing can be read, so nothing may be skipped.
+fixture; rm -rf "$FIX"/{digest,config,apt}; run
+check "registry outage without force: every image is rebuilt, none skipped" "TOTAL rebuild=7 skip=0" "$(total)"
+
+fixture; apt_out 0 > "$FIX/apt/x"; run
+check "the pulled image is removed after its package check" 7 "$(grep -c '^rmi reg.test/' "$FIX/calls")"
 
 fixture; FORCE=true run
 check "force: everything rebuilt" "TOTAL rebuild=7 skip=0" "$(total)"
 check "force: no image config read, no image pulled" 0 "$(grep -Ec '^run |json \.Image' "$FIX/calls")"
 
 # The fallback of the workflow: decision step broken (here: no registry answers at all) -> FORCE.
-fixture; rm -rf "$FIX"/{config,apt}; FORCE=true run
-check "force with unreadable images: still everything rebuilt" "TOTAL rebuild=7 skip=0" "$(total)"
+fixture; rm -rf "$FIX"/{digest,config,apt}; FORCE=true run
+check "fallback (force) during a registry outage: still everything rebuilt" "TOTAL rebuild=7 skip=0" "$(total)"
 
 echo
 echo "$((count - fails))/$count passed"

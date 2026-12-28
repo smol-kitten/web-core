@@ -54,14 +54,16 @@ decide() {
   echo "skip base digests unchanged, no package upgrade pending"
 }
 
-# registry_digest REF -> digest of the tag, or nothing. Three tries: a registry hiccup must not
-# look like "tag does not exist".
+# registry_digest REF -> digest of the tag; "absent" when the registry answers that the tag does
+# not exist; nothing when it cannot be read (three tries). Only a clear "not found" counts as
+# absent: a registry hiccup must never look like "tag does not exist".
 registry_digest() {
   local i out
   for i in 1 2 3; do
-    if out=$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>/dev/null) \
-       && [[ $out =~ ^sha256:[0-9a-f]{64}$ ]]; then
-      echo "$out"; return 0
+    if out=$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>&1); then
+      [[ $out =~ ^sha256:[0-9a-f]{64}$ ]] && { echo "$out"; return 0; }
+    elif grep -Eqi '(: not found|manifest unknown)' <<<"$out"; then
+      echo absent; return 0
     fi
     [ "$i" -lt 3 ] && sleep "${RETRY_SLEEP:-5}"
   done
@@ -82,11 +84,12 @@ print(d.get("created") or "-", labels.get("webcore.base.digest") or "-", labels.
 }
 
 # pending_upgrades REF -> number of packages "apt-get dist-upgrade" would install or upgrade in
-# the published image, or "error". Simulation only (-s); apt lists go to tmpfs, not to disk.
+# the published image, or "error" (also after APT_CHECK_TIMEOUT seconds, default 75; a check
+# takes about 10 s). Simulation only (-s); apt lists go to tmpfs, not to disk.
 # Error-Mode=any: a mirror that cannot be reached is an error, not "nothing to upgrade".
 pending_upgrades() {
   local out
-  if out=$(timeout "${APT_CHECK_TIMEOUT:-600}" docker run --rm --pull always --user 0 \
+  if out=$(timeout "${APT_CHECK_TIMEOUT:-75}" docker run --rm --pull always --user 0 \
              --entrypoint /bin/sh --tmpfs /var/lib/apt/lists --tmpfs /var/cache/apt "$1" -c \
              'apt-get -o APT::Update::Error-Mode=any update >/dev/null 2>&1 && LC_ALL=C apt-get -s dist-upgrade' \
              2>/dev/null) \
@@ -95,7 +98,12 @@ pending_upgrades() {
   else
     echo error
   fi
+  # Do not leave the pulled image in the runner's image store (19 images are about 6 GB, and a
+  # stale copy would stay behind after every rebuild). Fails harmlessly while a container uses it.
+  docker rmi "$1" >/dev/null 2>&1 || true
 }
+
+digest_or_unknown() { if [[ $1 =~ ^sha256: ]] || [ "$1" = "n/a" ]; then echo "$1"; else echo unknown; fi; }
 
 age_days() { # ISO timestamp -> whole days since then, or nothing
   local since now
@@ -125,16 +133,19 @@ main() {
     local kind=$1 image=$2 version=$3 variant=$4 base_version=$5
     local cur_base=${base_digest[$base_version]:-} cur_builder="n/a"
     local base_ref="$prefix/ubuntu-base:$base_version" builder_ref=""
-    [ -n "$cur_base" ] && base_ref="$prefix/ubuntu-base@$cur_base"
+    [[ $cur_base =~ ^sha256: ]] && base_ref="$prefix/ubuntu-base@$cur_base"
 
     if [ "$kind" = "nginx" ]; then
       cur_builder=${builder_digest[$version]:-}
-      # A version whose prep_base was never published cannot be built (unchanged behaviour).
-      if [ -z "$cur_builder" ]; then
-        report "$image" skip "prep_base:$version not in the registry (run build.yml first)"
+      builder_ref="$prefix/prep_base:$version"
+      # A version whose prep_base was never published cannot be built: skip it, but only when the
+      # registry says so ("not found"). A prep_base that cannot be read is no reason to skip: the
+      # decision below then says rebuild. FORCE rebuilds in every case.
+      if [ "$cur_builder" = "absent" ] && [ "$force" != "true" ]; then
+        report "$image" skip "prep_base:$version does not exist in the registry (run build.yml first)"
         return
       fi
-      builder_ref="$prefix/prep_base@$cur_builder"
+      [[ $cur_builder =~ ^sha256: ]] && builder_ref="$prefix/prep_base@$cur_builder"
     fi
 
     local cfg exists=false created="" label_base="" label_builder="" age="" verdict
@@ -157,7 +168,7 @@ main() {
       # Tags and digests only ([A-Za-z0-9._:/@-]), so plain string assembly is valid JSON.
       local entry
       entry=$(printf '{"version":"%s","variant":"%s","tag":"%s","base_ref":"%s","base_digest":"%s","builder_ref":"%s","builder_digest":"%s"}' \
-                "$version" "$variant" "$image" "$base_ref" "${cur_base:-unknown}" "$builder_ref" "${cur_builder:-unknown}")
+                "$version" "$variant" "$image" "$base_ref" "$(digest_or_unknown "$cur_base")" "$builder_ref" "$(digest_or_unknown "$cur_builder")")
       case $kind in
         nginx)  nginx="${nginx:+$nginx,}$entry" ;;
         static) static="${static:+$static,}$entry" ;;

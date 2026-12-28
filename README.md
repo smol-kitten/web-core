@@ -45,7 +45,7 @@ Docker Hub ──[monthly]──▶ ubuntu-base (GHCR mirror)
 
 - **Monthly** (`monthly-base.yml`): mirrors `ubuntu:24.04`, `25.10`, `26.04` to `ghcr.io/smol-kitten/ubuntu-base`. This is the only point that touches Docker Hub.
 - **Weekly** (`build.yml`, Sunday 04:00 UTC): compiles PHP from source using the ubuntu-base mirror; builds the core images and the legacy variant tags.
-- **Daily** (`security-update.yml`, 02:00 UTC): rebuilds runtime images from the GHCR ubuntu-base to apply OS-level apt patches within 24 hours, without re-compiling PHP.
+- **Daily** (`security-update.yml`, 04:20 UTC): rebuilds runtime images from the GHCR ubuntu-base to apply OS-level apt patches within 24 hours, without re-compiling PHP.
 
 ## Build Pipeline
 
@@ -630,7 +630,7 @@ Triggers: push to `main` that changes a build input (`Dockerfile_prep_base`, `_n
 
 ### `security-update.yml` — Daily OS Patch
 
-Triggers: daily 02:00 UTC, manual dispatch.
+Triggers: daily 04:20 UTC, manual dispatch.
 
 Rebuilds runtime images using the ubuntu-base GHCR mirror so OS-level security patches are applied within 24 hours without recompiling PHP. Runs Trivy scan after.
 
