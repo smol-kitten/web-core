@@ -26,6 +26,13 @@ jobs:
         version: [ "24.04", "25.10", "26.04" ]
     continue-on-error: ${{ matrix.version == '25.10' || matrix.version == '26.04' }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:

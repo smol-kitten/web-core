@@ -80,6 +80,13 @@ jobs:
     outputs:
       available: ${{ steps.probe.outputs.available }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -112,6 +119,13 @@ jobs:
       REPO: ghcr.io/${{ github.repository_owner }}
       LOCAL: webcore-pr-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
 
       - name: Log in to GitHub Container Registry
@@ -157,6 +171,13 @@ jobs:
     needs: test-build-nginx
     if: needs.test-build-nginx.result == 'success'
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
@@ -278,6 +299,13 @@ jobs:
     env:
       CORE_TAG: webcore-core:pr-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx

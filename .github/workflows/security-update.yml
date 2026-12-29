@@ -80,6 +80,13 @@ jobs:
       NGINX_LEAVES: 'imagick-cron redis-memcached-cron'
       BUN_BASE_VERSION: '24.04'
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
 
       # The script reads the registry with "docker buildx imagetools".
@@ -128,6 +135,13 @@ jobs:
         include: ${{ fromJSON(needs.decide.outputs.nginx) }}
     continue-on-error: ${{ matrix.version == '25.10' || matrix.version == '26.04' }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
@@ -174,6 +188,13 @@ jobs:
         include: ${{ fromJSON(needs.decide.outputs.static) }}
     continue-on-error: ${{ matrix.version == '25.10' || matrix.version == '26.04' }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
         id: buildx
@@ -208,6 +229,13 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.decide.outputs.bun) }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
         id: buildx
