@@ -54,6 +54,9 @@ concurrency:
 env:
   DOCKER_BUILD_RECORD_RETENTION_DAYS: ${{ startsWith(github.ref, 'refs/tags/') && 30 || (github.event_name == 'pull_request' && 3 || 7) }}
 
+# Runners on one machine can share a home directory, and with it the "current" buildx builder. So every
+# build names the builder of its own job; without it, another job's cleanup removed a builder in use
+# (2026-12-28, rebuild-nginx 24.04 imagick).
 jobs:
   # ------------------------------------------------------------------
   # Which images need a rebuild today? Builds nothing, pushes nothing.
@@ -82,6 +85,7 @@ jobs:
       # The script reads the registry with "docker buildx imagetools".
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+        id: buildx
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -128,6 +132,7 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+        id: buildx
         # Cap the buildkit container at 2 CPUs. It is a sibling of the runner (via docker.sock), so the
         # runner's own --cpus limit doesn't reach it; uncapped, make -j$(nproc) took all of n4 (2026-11-01).
         with:
@@ -154,6 +159,7 @@ jobs:
           BASE_DIGEST: ${{ matrix.base_digest }}
           BUILDER_DIGEST: ${{ matrix.builder_digest }}
           BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
         run: bash .github/scripts/publish-nginx.sh
 
   # Daily rebuild of static/SPA images (OS security patches)
@@ -170,6 +176,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
+        id: buildx
         with:
           driver-opts: |
             cpu-quota=200000
@@ -182,6 +189,7 @@ jobs:
       - name: Rebuild static image with latest OS patches
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./Dockerfile_static
           push: true
@@ -202,6 +210,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
+        id: buildx
         with:
           driver-opts: |
             cpu-quota=200000
@@ -214,6 +223,7 @@ jobs:
       - name: Rebuild Bun image with latest OS patches
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./Dockerfile_bun
           push: true

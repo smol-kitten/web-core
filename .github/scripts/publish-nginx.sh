@@ -9,7 +9,8 @@
 #
 # Environment: VERSION, REPO (for example ghcr.io/smol-kitten), UBUNTU_IMAGE, BUILDER_IMAGE,
 #   BASE_DIGEST, BUILDER_DIGEST (labels), BUILD_ID; optional WANT_PHP. Needs a buildx builder with
-#   the docker-container driver (setup-buildx-action), a registry login, and python3.
+#   the docker-container driver (setup-buildx-action; name it in BUILDX_BUILDER, because runners on
+#   one machine can share the current builder), a registry login, and python3.
 set -euo pipefail
 
 : "${VERSION:?}" "${REPO:?}" "${UBUNTU_IMAGE:?}" "${BUILDER_IMAGE:?}" "${BASE_DIGEST:?}" "${BUILDER_DIGEST:?}" "${BUILD_ID:?}"
