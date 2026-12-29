@@ -63,6 +63,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Test rebuild-decision.sh
         run: bash .github/scripts/test-rebuild-decision.sh
+      - name: Test prep-base-inputs.sh
+        run: bash .github/scripts/test-prep-base-inputs.sh
 
   # ------------------------------------------------------------------
   # Check whether the cached prep_base image exists in the registry.

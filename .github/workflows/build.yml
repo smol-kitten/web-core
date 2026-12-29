@@ -12,7 +12,8 @@
 #
 # Base image hierarchy:
 #   monthly-base.yml → ubuntu-base (GHCR mirror of Docker Hub ubuntu)
-#   build.yml weekly → prep_base  (PHP compiled from source, built on ubuntu-base)
+#   build.yml weekly → prep_base  (PHP compiled from source, built on ubuntu-base),
+#                      only when one of its inputs changed (.github/scripts/prep-base-inputs.sh)
 #   security-update.yml daily → runtime images (apt security patches, built on ubuntu-base);
 #                               rebuilds only images whose base digest or package set changed
 
@@ -26,6 +27,7 @@ on:
     # A new Dockerfile must be added here; the weekly run and workflow_dispatch have no path filter.
     paths:
       - 'Dockerfile_prep_base'
+      - '.github/scripts/prep-base-inputs.sh'
       - 'Dockerfile_nginx'
       - 'Dockerfile_static'
       - 'Dockerfile_bun'
@@ -40,6 +42,11 @@ on:
         description: 'Override PHP version (leave blank to auto-resolve latest 8.4.x)'
         required: false
         default: ''
+      force_builder:
+        description: 'Compile PHP again even when no input of prep_base changed'
+        type: boolean
+        required: false
+        default: false
       nginx_only:
         description: 'Rebuild only the nginx images (skip builder, static, bun); the published prep_base is used'
         type: boolean
@@ -68,6 +75,10 @@ jobs:
     outputs:
       php_version: ${{ steps.php.outputs.version }}
       php_sha256: ${{ steps.php.outputs.sha256 }}
+      imagick: ${{ steps.pecl.outputs.imagick }}
+      ssh2: ${{ steps.pecl.outputs.ssh2 }}
+      redis: ${{ steps.pecl.outputs.redis }}
+      memcached: ${{ steps.pecl.outputs.memcached }}
     steps:
       - name: Fetch latest PHP 8.4.x version
         id: php
@@ -88,6 +99,21 @@ jobs:
           echo "Resolved PHP version: $VERSION (tar.gz sha256 $SHA256)"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+      # Newest stable releases, as "pecl install <name>" picks them. Resolved here so that a new
+      # release changes the key of prep_base. ssh2 stays pinned, as before.
+      - name: Fetch latest stable PECL versions
+        id: pecl
+        if: ${{ !inputs.nginx_only }}
+        run: |
+          echo "ssh2=1.4.1" >> "$GITHUB_OUTPUT"
+          for ext in imagick redis memcached; do
+            V=$(curl -fsSL --retry 3 "https://pecl.php.net/rest/r/$ext/stable.txt" | tr -d '[:space:]')
+            [[ $V =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::pecl.php.net gives no stable version for $ext: '$V'"; exit 1; }
+            echo "$ext $V"
+            echo "$ext=$V" >> "$GITHUB_OUTPUT"
+          done
+        shell: bash
 
   # ------------------------------------------------------------------
   # Build and push prep_base (PHP compiled from source + all PECL exts)
@@ -124,12 +150,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compare the inputs with the published image
+        id: inputs
+        env:
+          VERSION: ${{ matrix.version }}
+          REPO: ghcr.io/${{ github.repository_owner }}
+          PHP_VERSION: ${{ needs.resolve-php-version.outputs.php_version }}
+          PHP_SHA256: ${{ needs.resolve-php-version.outputs.php_sha256 }}
+          IMAGICK_VERSION: ${{ needs.resolve-php-version.outputs.imagick }}
+          SSH2_VERSION: ${{ needs.resolve-php-version.outputs.ssh2 }}
+          REDIS_VERSION: ${{ needs.resolve-php-version.outputs.redis }}
+          MEMCACHED_VERSION: ${{ needs.resolve-php-version.outputs.memcached }}
+          FORCE: ${{ inputs.force_builder && 'true' || 'false' }}
+        run: bash .github/scripts/prep-base-inputs.sh
+
       - name: Ensure buildx cache directory
+        if: steps.inputs.outputs.build == 'true'
         run: |
           sudo mkdir -p /home/runner/.cache/buildx/prep-base
           sudo chmod -R 0777 /home/runner/.cache/buildx || true
 
       - name: Build and push builder image
+        if: steps.inputs.outputs.build == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -137,9 +179,14 @@ jobs:
           push: true
           tags: ghcr.io/${{ github.repository_owner }}/prep_base:${{ matrix.version }}
           build-args: |
-            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base:${{ matrix.version }}
+            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base@${{ steps.inputs.outputs.base_digest }}
             PHP_VERSION=${{ needs.resolve-php-version.outputs.php_version }}
             PHP_SHA256=${{ needs.resolve-php-version.outputs.php_sha256 }}
+            IMAGICK_VERSION=${{ needs.resolve-php-version.outputs.imagick }}
+            SSH2_VERSION=${{ needs.resolve-php-version.outputs.ssh2 }}
+            REDIS_VERSION=${{ needs.resolve-php-version.outputs.redis }}
+            MEMCACHED_VERSION=${{ needs.resolve-php-version.outputs.memcached }}
+          labels: webcore.prep.key=${{ steps.inputs.outputs.key }}
           cache-from: type=local,src=/home/runner/.cache/buildx/prep-base
           cache-to:   type=local,dest=/home/runner/.cache/buildx/prep-base,mode=max
 
