@@ -6,6 +6,10 @@
 #   BASE_IMAGE   - Ubuntu base image from GHCR mirror (default ghcr.io/smol-kitten/ubuntu-base:24.04)
 #   PHP_VERSION  - Full PHP version string e.g. 8.4.27
 #   PHP_SHA256   - sha256 of php-${PHP_VERSION}.tar.gz from php.net (build fails on mismatch; empty = no check)
+#   IMAGICK_VERSION, SSH2_VERSION, REDIS_VERSION, MEMCACHED_VERSION - PECL releases to compile
+#
+# build.yml skips this build when the published image was built from the same inputs
+# (.github/scripts/prep-base-inputs.sh). A new build argument must be added to the key there.
 
 ARG BASE_IMAGE=ghcr.io/smol-kitten/ubuntu-base:24.04
 FROM ${BASE_IMAGE}
@@ -152,8 +156,13 @@ RUN cp /usr/src/php-${PHP_VERSION}/php.ini-production \
     sed -i 's/;listen.mode = 0660/listen.mode = 0660/'                                /usr/local/php8.4/etc/php-fpm.d/www.conf
 
 # Build PECL extensions (imagick, ssh2, redis, memcached)
+# build.yml passes the newest stable release of imagick, redis and memcached.
+ARG IMAGICK_VERSION=3.8.1
+ARG SSH2_VERSION=1.4.1
+ARG REDIS_VERSION=6.4.0
+ARG MEMCACHED_VERSION=3.4.0
 RUN cd /tmp && \
-    wget -q https://pecl.php.net/get/imagick && \
+    wget -q -O imagick "https://pecl.php.net/get/imagick-${IMAGICK_VERSION}.tgz" && \
     mkdir imagick-src && tar -xzf imagick -C imagick-src --strip-components=1 && \
     cd imagick-src && \
     /usr/local/bin/phpize && \
@@ -162,13 +171,13 @@ RUN cd /tmp && \
     echo "extension=imagick.so" > /usr/local/php8.4/etc/conf.d/20-imagick.ini && \
     cd / && rm -rf /tmp/imagick-src /tmp/imagick
 
-RUN pecl install ssh2-1.4.1 && \
+RUN pecl install "ssh2-${SSH2_VERSION}" && \
     echo "extension=ssh2.so" > /usr/local/php8.4/etc/conf.d/20-ssh2.ini
 
-RUN pecl install redis && \
+RUN pecl install "redis-${REDIS_VERSION}" && \
     echo "extension=redis.so" > /usr/local/php8.4/etc/conf.d/20-redis.ini
 
-RUN pecl install memcached && \
+RUN pecl install "memcached-${MEMCACHED_VERSION}" && \
     echo "extension=memcached.so" > /usr/local/php8.4/etc/conf.d/20-memcached.ini
 
 # Strip binaries, remove static libs, dev headers (include/, php/build/), test/doc dirs, and build artefacts

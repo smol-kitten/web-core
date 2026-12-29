@@ -44,14 +44,14 @@ Docker Hub ──[monthly]──▶ ubuntu-base (GHCR mirror)
 ```
 
 - **Monthly** (`monthly-base.yml`): mirrors `ubuntu:24.04`, `25.10`, `26.04` to `ghcr.io/smol-kitten/ubuntu-base`. This is the only point that touches Docker Hub.
-- **Weekly** (`build.yml`, Sunday 04:00 UTC): compiles PHP from source using the ubuntu-base mirror; builds the core images and the legacy variant tags.
+- **Weekly** (`build.yml`, Sunday 04:00 UTC): compiles PHP from source using the ubuntu-base mirror, when something about it changed; builds the core images and the legacy variant tags.
 - **Daily** (`security-update.yml`, 04:20 UTC): rebuilds runtime images from the GHCR ubuntu-base to apply OS-level apt patches within 24 hours, without re-compiling PHP.
 
 ## Build Pipeline
 
 ### Stage 1 — prep_base (builder)
 
-Compiles PHP 8.4.x from source with all configure flags, installs PEAR/PECL, and compiles all optional extensions (imagick, redis, memcached, ssh2). One builder per Ubuntu version.
+Compiles PHP 8.4.x from source with all configure flags, installs PEAR/PECL, and compiles all optional extensions (imagick, redis, memcached, ssh2). One builder per Ubuntu version. The build is skipped when the published builder came from the same inputs: `Dockerfile_prep_base`, the PHP and extension versions, and the Ubuntu base image (`.github/scripts/prep-base-inputs.sh`).
 
 ```
 prep_base:24.04   prep_base:25.10   prep_base:26.04
@@ -620,7 +620,7 @@ Mirrors `ubuntu:24.04`, `25.10`, `26.04` from Docker Hub to `ghcr.io/smol-kitten
 
 Triggers: push to `main` that changes a build input (`Dockerfile_prep_base`, `_nginx`, `_static`, `_bun`, `src/`, `.dockerignore` or this workflow), weekly Sunday 04:00 UTC, manual dispatch.
 
-1. **resolve-php-version** — fetches latest PHP 8.4.x from php.net API (override via `php_version_override` input)
+1. **resolve-php-version** — fetches latest PHP 8.4.x from php.net API (override via `php_version_override` input) and the newest stable PECL versions. The next step compiles PHP only for Ubuntu versions whose inputs changed; the `force_builder` input compiles anyway
 2. **build-builder** — builds `prep_base` images (3 Ubuntu versions, `max-parallel: 3`)
 3. **build-nginx** — builds the nginx core image and the 4 legacy variants per Ubuntu version (15 images, `max-parallel: 2`)
 4. **build-static** — builds static/SPA images (3 Ubuntu versions)

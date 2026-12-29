@@ -12,7 +12,8 @@
 #
 # Base image hierarchy:
 #   monthly-base.yml → ubuntu-base (GHCR mirror of Docker Hub ubuntu)
-#   build.yml weekly → prep_base  (PHP compiled from source, built on ubuntu-base)
+#   build.yml weekly → prep_base  (PHP compiled from source, built on ubuntu-base),
+#                      only when one of its inputs changed (.github/scripts/prep-base-inputs.sh)
 #   security-update.yml daily → runtime images (apt security patches, built on ubuntu-base);
 #                               rebuilds only images whose base digest or package set changed
 
@@ -26,6 +27,7 @@ on:
     # A new Dockerfile must be added here; the weekly run and workflow_dispatch have no path filter.
     paths:
       - 'Dockerfile_prep_base'
+      - '.github/scripts/prep-base-inputs.sh'
       - 'Dockerfile_nginx'
       - 'Dockerfile_static'
       - 'Dockerfile_bun'
@@ -40,6 +42,11 @@ on:
         description: 'Override PHP version (leave blank to auto-resolve latest 8.4.x)'
         required: false
         default: ''
+      force_builder:
+        description: 'Compile PHP again even when no input of prep_base changed'
+        type: boolean
+        required: false
+        default: false
       nginx_only:
         description: 'Rebuild only the nginx images (skip builder, static, bun); the published prep_base is used'
         type: boolean
@@ -59,6 +66,9 @@ concurrency:
 env:
   DOCKER_BUILD_RECORD_RETENTION_DAYS: ${{ startsWith(github.ref, 'refs/tags/') && 30 || (github.event_name == 'pull_request' && 3 || 7) }}
 
+# Runners on one machine can share a home directory, and with it the "current" buildx builder. So every
+# build names the builder of its own job; without it, another job's cleanup removed a builder in use
+# (2026-12-28, rebuild-nginx 24.04 imagick).
 jobs:
   # ------------------------------------------------------------------
   # Resolve latest PHP 8.4.x from php.net (avoids hardcoded versions)
@@ -68,6 +78,10 @@ jobs:
     outputs:
       php_version: ${{ steps.php.outputs.version }}
       php_sha256: ${{ steps.php.outputs.sha256 }}
+      imagick: ${{ steps.pecl.outputs.imagick }}
+      ssh2: ${{ steps.pecl.outputs.ssh2 }}
+      redis: ${{ steps.pecl.outputs.redis }}
+      memcached: ${{ steps.pecl.outputs.memcached }}
     steps:
       - name: Fetch latest PHP 8.4.x version
         id: php
@@ -89,6 +103,21 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
 
+      # Newest stable releases, as "pecl install <name>" picks them. Resolved here so that a new
+      # release changes the key of prep_base. ssh2 stays pinned, as before.
+      - name: Fetch latest stable PECL versions
+        id: pecl
+        if: ${{ !inputs.nginx_only }}
+        run: |
+          echo "ssh2=1.4.1" >> "$GITHUB_OUTPUT"
+          for ext in imagick redis memcached; do
+            V=$(curl -fsSL --retry 3 "https://pecl.php.net/rest/r/$ext/stable.txt" | tr -d '[:space:]')
+            [[ $V =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::pecl.php.net gives no stable version for $ext: '$V'"; exit 1; }
+            echo "$ext $V"
+            echo "$ext=$V" >> "$GITHUB_OUTPUT"
+          done
+        shell: bash
+
   # ------------------------------------------------------------------
   # Build and push prep_base (PHP compiled from source + all PECL exts)
   # Uses ubuntu-base from GHCR — never pulls from Docker Hub.
@@ -106,10 +135,18 @@ jobs:
         version: [ "24.04", "25.10", "26.04" ]
     continue-on-error: ${{ matrix.version == '25.10' || matrix.version == '26.04' }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+        id: buildx
         # Cap the buildkit container at 2 CPUs. It is a sibling of the runner (via docker.sock), so the
         # runner's own --cpus limit doesn't reach it; uncapped, make -j$(nproc) took all of n4 (2026-11-01).
         with:
@@ -124,22 +161,44 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Compare the inputs with the published image
+        id: inputs
+        env:
+          VERSION: ${{ matrix.version }}
+          REPO: ghcr.io/${{ github.repository_owner }}
+          PHP_VERSION: ${{ needs.resolve-php-version.outputs.php_version }}
+          PHP_SHA256: ${{ needs.resolve-php-version.outputs.php_sha256 }}
+          IMAGICK_VERSION: ${{ needs.resolve-php-version.outputs.imagick }}
+          SSH2_VERSION: ${{ needs.resolve-php-version.outputs.ssh2 }}
+          REDIS_VERSION: ${{ needs.resolve-php-version.outputs.redis }}
+          MEMCACHED_VERSION: ${{ needs.resolve-php-version.outputs.memcached }}
+          FORCE: ${{ inputs.force_builder && 'true' || 'false' }}
+        run: bash .github/scripts/prep-base-inputs.sh
+
       - name: Ensure buildx cache directory
+        if: steps.inputs.outputs.build == 'true'
         run: |
           sudo mkdir -p /home/runner/.cache/buildx/prep-base
           sudo chmod -R 0777 /home/runner/.cache/buildx || true
 
       - name: Build and push builder image
+        if: steps.inputs.outputs.build == 'true'
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./Dockerfile_prep_base
           push: true
           tags: ghcr.io/${{ github.repository_owner }}/prep_base:${{ matrix.version }}
           build-args: |
-            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base:${{ matrix.version }}
+            BASE_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base@${{ steps.inputs.outputs.base_digest }}
             PHP_VERSION=${{ needs.resolve-php-version.outputs.php_version }}
             PHP_SHA256=${{ needs.resolve-php-version.outputs.php_sha256 }}
+            IMAGICK_VERSION=${{ needs.resolve-php-version.outputs.imagick }}
+            SSH2_VERSION=${{ needs.resolve-php-version.outputs.ssh2 }}
+            REDIS_VERSION=${{ needs.resolve-php-version.outputs.redis }}
+            MEMCACHED_VERSION=${{ needs.resolve-php-version.outputs.memcached }}
+          labels: webcore.prep.key=${{ steps.inputs.outputs.key }}
           cache-from: type=local,src=/home/runner/.cache/buildx/prep-base
           cache-to:   type=local,dest=/home/runner/.cache/buildx/prep-base,mode=max
 
@@ -166,10 +225,18 @@ jobs:
         variant:   [ "plain", "imagick", "cron", "imagick-cron", "redis-memcached-cron" ]
     continue-on-error: ${{ matrix.version == '25.10' || matrix.version == '26.04' }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+        id: buildx
         with:
           driver-opts: |
             cpu-quota=200000
@@ -220,6 +287,7 @@ jobs:
       - name: Build and push nginx variant image
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./Dockerfile_nginx
           push: true
@@ -270,8 +338,16 @@ jobs:
         version: [ "24.04", "25.10", "26.04" ]
     continue-on-error: ${{ matrix.version == '25.10' || matrix.version == '26.04' }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
+        id: buildx
         with:
           driver-opts: |
             cpu-quota=200000
@@ -298,6 +374,7 @@ jobs:
       - name: Build and push static image
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./Dockerfile_static
           push: true
@@ -315,8 +392,16 @@ jobs:
     if: ${{ !inputs.nginx_only }}
     runs-on: self-hosted
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
+        id: buildx
         with:
           driver-opts: |
             cpu-quota=200000
@@ -343,6 +428,7 @@ jobs:
       - name: Build and push Bun image
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./Dockerfile_bun
           push: true

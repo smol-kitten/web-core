@@ -24,6 +24,9 @@ concurrency:
 env:
   DOCKER_BUILD_RECORD_RETENTION_DAYS: ${{ startsWith(github.ref, 'refs/tags/') && 30 || (github.event_name == 'pull_request' && 3 || 7) }}
 
+# Runners on one machine can share a home directory, and with it the "current" buildx builder. So every
+# build names the builder of its own job; without it, another job's cleanup removed a builder in use
+# (2026-12-28, rebuild-nginx 24.04 imagick).
 jobs:
   # ------------------------------------------------------------------
   # Dockerfile lint with hadolint
@@ -63,6 +66,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Test rebuild-decision.sh
         run: bash .github/scripts/test-rebuild-decision.sh
+      - name: Test prep-base-inputs.sh
+        run: bash .github/scripts/test-prep-base-inputs.sh
 
   # ------------------------------------------------------------------
   # Check whether the cached prep_base image exists in the registry.
@@ -75,6 +80,13 @@ jobs:
     outputs:
       available: ${{ steps.probe.outputs.available }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -103,10 +115,18 @@ jobs:
     needs: check-prep-base
     if: needs.check-prep-base.outputs.available == 'true'
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+        id: buildx
         # Cap the buildkit container at 2 CPUs. It is a sibling of the runner (via docker.sock), so the
         # runner's own --cpus limit doesn't reach it; uncapped, make -j$(nproc) took all of n4 (2026-11-01).
         with:
@@ -124,6 +144,7 @@ jobs:
       - name: Build nginx runtime image (no push)
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./Dockerfile_nginx
           push: false
@@ -144,10 +165,18 @@ jobs:
     needs: test-build-nginx
     if: needs.test-build-nginx.result == 'success'
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+        id: buildx
         with:
           driver-opts: |
             cpu-quota=200000
@@ -163,6 +192,7 @@ jobs:
       - name: Build test image
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./Dockerfile_nginx
           push: false
@@ -263,10 +293,18 @@ jobs:
     env:
       CORE_TAG: webcore-core:pr-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      # Runners on one machine can share a home directory. With a Docker config of its own, a job keeps
+      # its registry login and its buildx builder when another job logs out or cleans up.
+      - name: Docker config for this job only
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/docker-config-XXXXXX")
+          if [ -d "$HOME/.docker/cli-plugins" ]; then ln -s "$HOME/.docker/cli-plugins" "$dir/cli-plugins"; fi
+          echo "DOCKER_CONFIG=$dir" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+        id: buildx
         with:
           driver-opts: |
             cpu-quota=200000
@@ -282,6 +320,7 @@ jobs:
       - name: Build core image (no push)
         uses: docker/build-push-action@v7
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: .
           file: ./Dockerfile_nginx
           push: false
