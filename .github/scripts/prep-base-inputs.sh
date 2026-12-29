@@ -11,7 +11,10 @@
 # Usage: prep-base-inputs.sh             (needs a registry login and docker buildx)
 #   VERSION          Ubuntu version                                            (required)
 #   REPO             for example ghcr.io/smol-kitten                           (required)
-#   PHP_VERSION, PHP_SHA256, IMAGICK_VERSION, SSH2_VERSION, REDIS_VERSION, MEMCACHED_VERSION (required)
+#   PHP_VERSION, PHP_SHA256                                                    (required)
+#   IMAGICK_VERSION, SSH2_VERSION, REDIS_VERSION, MEMCACHED_VERSION
+#                    empty = could not be resolved: keep the published image; an error when there
+#                    is none, or with FORCE
 #   FORCE            "true" = build, whatever the key says                     (default false)
 # Output: key=, base_digest= and build=true|false in $GITHUB_OUTPUT.
 #
@@ -19,7 +22,10 @@
 set -euo pipefail
 
 : "${VERSION:?}" "${REPO:?}" "${PHP_VERSION:?}" "${PHP_SHA256:?}"
-: "${IMAGICK_VERSION:?}" "${SSH2_VERSION:?}" "${REDIS_VERSION:?}" "${MEMCACHED_VERSION:?}"
+missing=""
+for v in IMAGICK_VERSION SSH2_VERSION REDIS_VERSION MEMCACHED_VERSION; do
+  [ -n "${!v:-}" ] || missing="$missing $v"
+done
 dockerfile="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../Dockerfile_prep_base"
 
 # Without the base digest there is no key and nothing to pin the build to: stop.
@@ -29,7 +35,7 @@ base_digest=$(docker buildx imagetools inspect "$REPO/ubuntu-base:$VERSION" --fo
 key=$({
   sha256sum < "$dockerfile"
   printf '%s\n' "base=$base_digest" "php=$PHP_VERSION" "php_sha256=$PHP_SHA256" \
-    "imagick=$IMAGICK_VERSION" "ssh2=$SSH2_VERSION" "redis=$REDIS_VERSION" "memcached=$MEMCACHED_VERSION"
+    "imagick=${IMAGICK_VERSION:-}" "ssh2=${SSH2_VERSION:-}" "redis=${REDIS_VERSION:-}" "memcached=${MEMCACHED_VERSION:-}"
 } | sha256sum | cut -d' ' -f1)
 
 # An image that cannot be read, or has no label, counts as different: build.
@@ -41,7 +47,13 @@ if "config" not in d:      # index: one entry per platform
 print(((d.get("config") or {}).get("Labels") or {}).get("webcore.prep.key") or "")
 ' 2>/dev/null) || published=""
 
-if [ "${FORCE:-false}" = "true" ]; then build=true why="forced"
+if [ -n "$missing" ]; then
+  if [ "${FORCE:-false}" = "true" ] || [ -z "$published" ]; then
+    echo "::error::prep_base:$VERSION must be built, but these versions are unknown:$missing"; exit 1
+  fi
+  echo "::warning::prep_base:$VERSION: versions unknown:$missing; keeping the published image"
+  build=false why="extension versions unknown, published image kept"
+elif [ "${FORCE:-false}" = "true" ]; then build=true why="forced"
 elif [ "$published" = "$key" ]; then build=false why="inputs unchanged"
 else build=true why="published key is ${published:-missing}"; fi
 

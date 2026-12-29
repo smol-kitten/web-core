@@ -41,6 +41,13 @@ for change in PHP_VERSION=8.4.2 PHP_SHA256=y IMAGICK_VERSION=2 SSH2_VERSION=2 RE
 done
 run FORCE=true
 check "forced: build" true "$build"
+run REDIS_VERSION=
+check "PECL version unknown, image published: keep it" false "$build"
+run REDIS_VERSION= FORCE=true
+check "PECL version unknown, forced: error" error "$build"
+json=""; run REDIS_VERSION=
+check "PECL version unknown, no published image: error" error "$build"
+json=$(label "$first")
 run BASE=
 check "ubuntu-base digest not readable: error, no skip" error "$build"
 [ "$fails" -eq 0 ] && echo "all passed"

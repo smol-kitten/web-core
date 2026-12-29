@@ -624,7 +624,7 @@ Mirrors `ubuntu:24.04`, `25.10`, `26.04` from Docker Hub to `ghcr.io/smol-kitten
 
 Triggers: push to `main` that changes a build input (`Dockerfile_prep_base`, `_nginx`, `_static`, `_bun`, `src/`, `.dockerignore`, `docker-bake.hcl`, `.github/scripts/publish-nginx.sh` or this workflow), weekly Sunday 04:00 UTC, manual dispatch.
 
-1. **resolve-php-version** — fetches latest PHP 8.4.x from php.net API (override via `php_version_override` input) and the newest stable PECL versions. The next step compiles PHP only for Ubuntu versions whose inputs changed; the `force_builder` input compiles anyway
+1. **resolve-php-version** — fetches latest PHP 8.4.x from php.net API (override via `php_version_override` input) and the newest stable PECL versions. The next step compiles PHP only for Ubuntu versions whose inputs changed; the `force_builder` input compiles anyway, without cache. If pecl.php.net cannot be reached, the published builder is kept
 2. **build-builder** — builds `prep_base` images (3 Ubuntu versions, `max-parallel: 3`)
 3. **build-nginx** — one job per Ubuntu version: builds the nginx core image and the 4 legacy variants together, pushes them without a tag, checks each one, then moves the five tags (`.github/scripts/publish-nginx.sh`). If anything fails, all five tags keep their previous image
 4. **build-static** — builds static/SPA images (3 Ubuntu versions)

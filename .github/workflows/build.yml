@@ -45,7 +45,7 @@ on:
         required: false
         default: ''
       force_builder:
-        description: 'Compile PHP again even when no input of prep_base changed'
+        description: 'Compile PHP again, without cache, even when no input of prep_base changed'
         type: boolean
         required: false
         default: false
@@ -113,8 +113,10 @@ jobs:
         run: |
           echo "ssh2=1.4.1" >> "$GITHUB_OUTPUT"
           for ext in imagick redis memcached; do
-            V=$(curl -fsSL --retry 3 "https://pecl.php.net/rest/r/$ext/stable.txt" | tr -d '[:space:]')
-            [[ $V =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::pecl.php.net gives no stable version for $ext: '$V'"; exit 1; }
+            V=$(curl -fsSL --retry 3 --max-time 60 "https://pecl.php.net/rest/r/$ext/stable.txt" | tr -d '[:space:]') || V=""
+            # No version: the output stays empty, and prep-base-inputs.sh keeps the published prep_base.
+            # An outage of pecl.php.net must not stop the nginx, static and bun images.
+            [[ $V =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::warning::pecl.php.net gives no stable version for $ext: '$V'"; continue; }
             echo "$ext $V"
             echo "$ext=$V" >> "$GITHUB_OUTPUT"
           done
@@ -201,6 +203,8 @@ jobs:
             REDIS_VERSION=${{ needs.resolve-php-version.outputs.redis }}
             MEMCACHED_VERSION=${{ needs.resolve-php-version.outputs.memcached }}
           labels: webcore.prep.key=${{ steps.inputs.outputs.key }}
+          # A forced build must really compile, with today's -dev packages: no cached layer.
+          no-cache: ${{ inputs.force_builder == true }}
           cache-from: type=local,src=/home/runner/.cache/buildx/prep-base
           cache-to:   type=local,dest=/home/runner/.cache/buildx/prep-base,mode=max
 
