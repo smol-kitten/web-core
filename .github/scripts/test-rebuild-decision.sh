@@ -115,7 +115,7 @@ fixture() { # fresh registry where everything is up to date
     echo "$A" > "$FIX/digest/reg.test_o_ubuntu-base_$v"
     echo "$P" > "$FIX/digest/reg.test_o_prep_base_$v"
     for s in "" -imagick; do
-      echo "{\"created\":\"$now\",\"config\":{\"Labels\":{\"webcore.base.digest\":\"$A\",\"webcore.builder.digest\":\"$P\"}}}" > "$FIX/config/reg.test_o_nginx_$v$s"
+      echo "{\"created\":\"$now\",\"config\":{\"Labels\":{\"webcore.base.digest\":\"$A\",\"webcore.builder.digest\":\"$P\",\"webcore.build.id\":\"b1\"}}}" > "$FIX/config/reg.test_o_nginx_$v$s"
       apt_out 0 > "$FIX/apt/reg.test_o_nginx_$v$s"
     done
     echo "{\"created\":\"$now\",\"config\":{\"Labels\":{\"webcore.base.digest\":\"$A\"}}}" > "$FIX/config/reg.test_o_static_$v"
@@ -129,12 +129,13 @@ run() { # -> sets $out (GITHUB_OUTPUT content) and $log (stdout)
   out=$work/out; : > "$out"
   log=$(PATH="$work/bin:$PATH" GITHUB_OUTPUT="$out" GITHUB_STEP_SUMMARY=/dev/null RETRY_SLEEP=0 \
         REGISTRY=reg.test OWNER=o VERSIONS="24.04 26.04" NGINX_VARIANTS="plain imagick" \
-        FORCE="${FORCE:-false}" bash "$here/rebuild-decision.sh")
+        NGINX_LEAVES="${LEAVES:-}" FORCE="${FORCE:-false}" bash "$here/rebuild-decision.sh")
 }
 field() { # KIND EXPR(python, entry list is m) -> value from the matrix in GITHUB_OUTPUT
   grep "^$1=" "$out" | cut -d= -f2- | python3 -c "import json,sys; m=json.load(sys.stdin); print($2)"
 }
 tags() { field "$1" "' '.join(e['tag'] for e in m)"; }
+versions() { field nginx "' '.join(e['version'] for e in m)"; }
 total() { grep '^TOTAL' <<<"$log"; }
 
 fixture; run
@@ -143,20 +144,21 @@ check "all up to date: empty matrices" "[] [] []" "$(grep -E '^(nginx|static|bun
 check "all up to date: every image got a package check" 7 "$(grep -c '^run ' "$FIX/calls")"
 
 fixture; apt_out 2 > "$FIX/apt/reg.test_o_nginx_24.04-imagick"; run
-check "fixed package in one variant: only that variant is rebuilt" "reg.test/o/nginx:24.04-imagick" "$(tags nginx)"
-check "fixed package in one variant: totals" "TOTAL rebuild=1 skip=6" "$(total)"
+check "fixed package in one variant: all tags of that version are rebuilt, together" "24.04" "$(versions)"
+check "fixed package in one variant: totals" "TOTAL rebuild=2 skip=5" "$(total)"
+check "fixed package in one variant: the reason names it" 2 "$(grep -c 'nginx:24.04.* rebuild imagick: 2 package upgrade' <<<"$log")"
 check "rebuild entry pins both base images by digest" "reg.test/o/ubuntu-base@$A reg.test/o/prep_base@$P $A $P" \
   "$(field nginx "' '.join(m[0][k] for k in ('base_ref','builder_ref','base_digest','builder_digest'))")"
 
 fixture; echo "$B" > "$FIX/digest/reg.test_o_ubuntu-base_24.04"; run
 check "ubuntu-base:24.04 digest changed: all 24.04 images + bun rebuilt, 26.04 untouched" \
-  "reg.test/o/nginx:24.04 reg.test/o/nginx:24.04-imagick|reg.test/o/static:24.04|reg.test/o/bun:latest" \
-  "$(tags nginx)|$(tags static)|$(tags bun)"
+  "24.04|reg.test/o/static:24.04|reg.test/o/bun:latest" \
+  "$(versions)|$(tags static)|$(tags bun)"
 check "base digest change needs no image pull" 3 "$(grep -c '^run ' "$FIX/calls")"
 
 fixture; echo "$Q" > "$FIX/digest/reg.test_o_prep_base_26.04"; run
 check "prep_base:26.04 digest changed: the 26.04 nginx images rebuilt, static not" \
-  "reg.test/o/nginx:26.04 reg.test/o/nginx:26.04-imagick|" "$(tags nginx)|$(tags static)"
+  "26.04|" "$(versions)|$(tags static)"
 
 fixture; rm "$FIX/apt/reg.test_o_static_26.04"; run
 check "package check fails (pull or apt error): rebuild" "reg.test/o/static:26.04" "$(tags static)"
@@ -165,10 +167,21 @@ fixture; echo "E: garbage" > "$FIX/apt/reg.test_o_static_26.04"; run
 check "package check prints no apt summary line: rebuild" "reg.test/o/static:26.04" "$(tags static)"
 
 fixture; rm "$FIX/config/reg.test_o_nginx_26.04"; run
-check "published image missing: rebuild" "reg.test/o/nginx:26.04" "$(tags nginx)"
+check "published image missing: rebuild" "26.04" "$(versions)"
 
 fixture; echo '{"created":"'"$now"'","config":{"Labels":{}}}' > "$FIX/config/reg.test_o_nginx_26.04"; run
-check "image without labels (built before this change): rebuild" "reg.test/o/nginx:26.04" "$(tags nginx)"
+check "image without labels: rebuild" "26.04" "$(versions)"
+
+fixture; sed -i 's/"b1"/"b2"/' "$FIX/config/reg.test_o_nginx_26.04-imagick"; run
+check "tags from different builds (publishing stopped half way): rebuild" "26.04" "$(versions)"
+
+fixture; sed -i 's/,"webcore.build.id":"b1"//' "$FIX"/config/reg.test_o_nginx_24.04*; run
+check "tags without a build id (separately built images): rebuild" "24.04" "$(versions)"
+
+fixture; LEAVES=imagick run
+check "NGINX_LEAVES: only the leaves get a package check (2 nginx + 2 static + bun)" 5 "$(grep -c '^run ' "$FIX/calls")"
+fixture; apt_out 1 > "$FIX/apt/reg.test_o_nginx_26.04-imagick"; LEAVES=imagick run
+check "NGINX_LEAVES: a pending package in a leaf rebuilds the version" "26.04" "$(versions)"
 
 fixture; sed -i "s/$now/$old/" "$FIX/config/reg.test_o_bun_latest"; run
 check "image older than the limit: rebuild" "reg.test/o/bun:latest" "$(tags bun)"
@@ -180,7 +193,7 @@ check "ubuntu-base digest not resolvable: rebuild attempt, tag reference as fall
 
 fixture; echo UNREADABLE > "$FIX/digest/reg.test_o_prep_base_26.04"; run
 check "prep_base cannot be read (registry error): its nginx images are rebuilt, never skipped" \
-  "reg.test/o/nginx:26.04 reg.test/o/nginx:26.04-imagick" "$(tags nginx)"
+  "26.04" "$(versions)"
 check "prep_base cannot be read: tag reference as fallback, label 'unknown'" \
   "reg.test/o/prep_base:26.04 unknown" "$(field nginx "' '.join(m[0][k] for k in ('builder_ref','builder_digest'))")"
 

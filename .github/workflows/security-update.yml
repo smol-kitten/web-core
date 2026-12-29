@@ -6,9 +6,9 @@
 # Uses ubuntu-base from GHCR (mirrored monthly by monthly-base.yml) so
 # the runtime base layer is always from our own registry, never Docker Hub.
 #
-# nginx: only the variants that fleet repos use are in the daily list (5 variants
-# x 3 Ubuntu versions = 15 images). The full set of 96 wrote ~340 GiB a day to the runner SSDs
-# (measured 2026-11-10). To get a variant into the daily list, add it to NGINX_VARIANTS.
+# nginx: only the variants that fleet repos use are published (5 tags x 3 Ubuntu versions). The full
+# set of 96 wrote ~340 GiB a day to the runner SSDs (measured 2026-11-10). The five tags of a version
+# are built together on one core image (docker-bake.hcl); if one needs a rebuild, all five get it.
 #
 # Compare first, build after: the "decide" job asks the registry, per published image, whether a
 # rebuild would change anything (.github/scripts/rebuild-decision.sh). An image is rebuilt when
@@ -16,7 +16,7 @@
 #   - "apt-get dist-upgrade" inside the published image would install or upgrade a package, or
 #   - it is older than 8 days, has no digest labels, or any of these checks fails.
 # It is skipped only when all checks pass. A day without a new base image and without a package
-# update for an image builds nothing for it (was: 19 image builds every day).
+# update builds nothing.
 # If the decision step itself breaks, the workflow rebuilds everything, as before.
 #
 # Manual run (workflow_dispatch): dry_run = print the decision table, build nothing;
@@ -60,7 +60,7 @@ jobs:
   # ------------------------------------------------------------------
   decide:
     runs-on: self-hosted
-    # Worst case of the script: 19 package checks x 75 s (APT_CHECK_TIMEOUT) plus registry lookups.
+    # Worst case of the script: 10 package checks x 75 s (APT_CHECK_TIMEOUT) plus registry lookups.
     timeout-minutes: 30
     outputs:
       nginx: ${{ steps.fallback.outputs.nginx || steps.decision.outputs.nginx }}
@@ -69,9 +69,12 @@ jobs:
     env:
       OWNER: ${{ github.repository_owner }}
       VERSIONS: '24.04 25.10 26.04'
-      # Tag suffix without the leading dash; flag order as in build.yml
-      # (imagick, redis, memcached, ssh2, cron). "plain" = no extension.
+      # Tag suffix without the leading dash, "plain" = the core image. Same list as VARIANTS in
+      # docker-bake.hcl (the PR test compares them).
       NGINX_VARIANTS: 'plain imagick cron imagick-cron redis-memcached-cron'
+      # The variants that together contain every package of the others: only these are pulled for
+      # the package check.
+      NGINX_LEAVES: 'imagick-cron redis-memcached-cron'
       BUN_BASE_VERSION: '24.04'
     steps:
       - uses: actions/checkout@v7
@@ -104,8 +107,10 @@ jobs:
           echo "::warning::rebuild-decision.sh failed; rebuilding every image (see the step above)"
           bash .github/scripts/rebuild-decision.sh
 
+  # One job per Ubuntu version: publish-nginx.sh builds all tags of the version on one core image,
+  # checks them, and only then moves the tags.
   rebuild-nginx:
-    name: rebuild-nginx (${{ matrix.version }}, ${{ matrix.variant }})
+    name: rebuild-nginx (${{ matrix.version }})
     needs: decide
     if: ${{ !inputs.dry_run && needs.decide.outputs.nginx != '[]' }}
     runs-on: self-hosted
@@ -115,7 +120,7 @@ jobs:
       # tripped the mari-gate EMERGENCY valve (2026-10-18 09:10-09:36Z, load1 up to 41).
       max-parallel: 2
       matrix:
-        # Entries from the decide job: version, variant, tag, base_ref, base_digest, builder_ref, builder_digest
+        # Entries from the decide job: version, base_ref, base_digest, builder_ref, builder_digest
         include: ${{ fromJSON(needs.decide.outputs.nginx) }}
     continue-on-error: ${{ matrix.version == '25.10' || matrix.version == '26.04' }}
     steps:
@@ -137,42 +142,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Feature flags from the variant name
-        id: meta
-        run: |
-          VARIANT="${{ matrix.variant }}"
-          flag() { case "-${VARIANT}-" in *"-$1-"*) echo true ;; *) echo false ;; esac; }
-          {
-            echo "imagick=$(flag imagick)"
-            echo "redis=$(flag redis)"
-            echo "memcached=$(flag memcached)"
-            echo "ssh2=$(flag ssh2)"
-            echo "cron=$(flag cron)"
-          } >> "$GITHUB_OUTPUT"
-        shell: bash
-
       # Both base images are pinned to the digests the decide job read, and those digests are
       # written into the image as labels: tomorrow's decision compares them with the registry.
       # (A version whose prep_base tag does not exist never gets here: the decide job skips it.)
-      - name: Rebuild nginx image with latest OS patches
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile_nginx
-          push: true
-          pull: true
-          tags: ${{ matrix.tag }}
-          labels: |
-            webcore.base.digest=${{ matrix.base_digest }}
-            webcore.builder.digest=${{ matrix.builder_digest }}
-          build-args: |
-            BUILDER_IMAGE=${{ matrix.builder_ref }}
-            UBUNTU_IMAGE=${{ matrix.base_ref }}
-            INSTALL_IMAGICK=${{ steps.meta.outputs.imagick }}
-            INSTALL_REDIS=${{ steps.meta.outputs.redis }}
-            INSTALL_MEMCACHED=${{ steps.meta.outputs.memcached }}
-            INSTALL_SSH2=${{ steps.meta.outputs.ssh2 }}
-            INSTALL_CRON=${{ steps.meta.outputs.cron }}
+      - name: Rebuild all nginx tags of this version with latest OS patches
+        env:
+          REPO: ghcr.io/${{ github.repository_owner }}
+          VERSION: ${{ matrix.version }}
+          UBUNTU_IMAGE: ${{ matrix.base_ref }}
+          BUILDER_IMAGE: ${{ matrix.builder_ref }}
+          BASE_DIGEST: ${{ matrix.base_digest }}
+          BUILDER_DIGEST: ${{ matrix.builder_digest }}
+          BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: bash .github/scripts/publish-nginx.sh
 
   # Daily rebuild of static/SPA images (OS security patches)
   rebuild-static:

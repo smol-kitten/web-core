@@ -67,7 +67,7 @@ nginx:24.04   nginx:25.10   nginx:26.04
 
 The core image carries the four compiled optional extensions (imagick, redis, memcached, ssh2; about 1.4 MB together) but loads none of them, and it has none of their runtime packages. The consuming project switches on what it needs with one build step, see [Optional features](#optional-features-webcore-enable).
 
-A few pre-made variant tags (`-imagick`, `-cron`, `-imagick-cron`, `-redis-memcached-cron`) are still built for projects that have not moved yet. They are built with the same `webcore-enable` command and end when their last user has moved. The other combinations of the old 96-image matrix are no longer rebuilt; their tags stay in the registry and get no updates.
+A few pre-made variant tags (`-imagick`, `-cron`, `-imagick-cron`, `-redis-memcached-cron`) are still built for projects that have not moved yet. Each is one small `webcore-enable` layer on the core image. All five tags of an Ubuntu version are built together (`docker-bake.hcl`), so they share every core layer: a host that runs several of them stores and loads the core once. They end when their last user has moved. The other combinations of the old 96-image matrix are no longer rebuilt; their tags stay in the registry and get no updates.
 
 ## Image Tags
 
@@ -178,7 +178,7 @@ Rebuild the base image when `Dockerfile.base` changes and on a schedule (weekly)
 | `INSTALL_SSH2` | `false` | Run `webcore-enable ssh2` |
 | `INSTALL_CRON` | `false` | Run `webcore-enable cron` |
 
-The published core image is built with all five set to `false`. The arguments exist for the legacy variant tags.
+The `INSTALL_*` arguments belong to the last stage, which a plain `docker build` uses. The published tags are the stages `core`, `cron`, `imagick`, `imagick-cron` and `redis-memcached-cron`; `docker-bake.hcl` builds them together and ignores the arguments.
 
 ### Dockerfile_static / Dockerfile_bun
 
@@ -202,6 +202,10 @@ docker build -f Dockerfile_nginx \
   --build-arg INSTALL_IMAGICK=true \
   --build-arg INSTALL_REDIS=true \
   -t nginx:24.04-redis-imagick .
+
+# Stage 2, all published tags of one Ubuntu version at once
+REPO=local UBUNTU_IMAGE=ubuntu:24.04 BUILDER_IMAGE=prep_base:24.04 VERSION=24.04 \
+  docker buildx bake -f docker-bake.hcl
 
 # Build static/SPA image
 docker build -f Dockerfile_static \
@@ -618,11 +622,11 @@ Mirrors `ubuntu:24.04`, `25.10`, `26.04` from Docker Hub to `ghcr.io/smol-kitten
 
 ### `build.yml` — Full Build Pipeline
 
-Triggers: push to `main` that changes a build input (`Dockerfile_prep_base`, `_nginx`, `_static`, `_bun`, `src/`, `.dockerignore` or this workflow), weekly Sunday 04:00 UTC, manual dispatch.
+Triggers: push to `main` that changes a build input (`Dockerfile_prep_base`, `_nginx`, `_static`, `_bun`, `src/`, `.dockerignore`, `docker-bake.hcl`, `.github/scripts/publish-nginx.sh` or this workflow), weekly Sunday 04:00 UTC, manual dispatch.
 
 1. **resolve-php-version** — fetches latest PHP 8.4.x from php.net API (override via `php_version_override` input)
 2. **build-builder** — builds `prep_base` images (3 Ubuntu versions, `max-parallel: 3`)
-3. **build-nginx** — builds the nginx core image and the 4 legacy variants per Ubuntu version (15 images, `max-parallel: 2`)
+3. **build-nginx** — one job per Ubuntu version: builds the nginx core image and the 4 legacy variants together, pushes them without a tag, checks each one, then moves the five tags (`.github/scripts/publish-nginx.sh`). If anything fails, all five tags keep their previous image
 4. **build-static** — builds static/SPA images (3 Ubuntu versions)
 5. **build-bun** — builds the Bun edge runtime image
 6. **scan-images** — runs Trivy vulnerability scan on sample images
@@ -640,7 +644,7 @@ It compares first and builds after. The `decide` job (`.github/scripts/rebuild-d
 - `apt-get dist-upgrade` inside the published image would install or upgrade a package,
 - it is older than 8 days, has no digest labels, or a check fails.
 
-An image is skipped only when every check passes. If the decision step itself fails, all images are rebuilt. Manual dispatch has two switches: `dry_run` prints the decision table and builds nothing, `force` rebuilds everything. The decision logic has its own test: `bash .github/scripts/test-rebuild-decision.sh` (also a job in `pr-test.yml`).
+An image is skipped only when every check passes. The nginx tags of one Ubuntu version are one unit: if one needs a rebuild, or the five do not come from the same build (label `webcore.build.id`), all five are rebuilt together. The package check pulls only `-imagick-cron` and `-redis-memcached-cron`, which contain every package of the others. If the decision step itself fails, all images are rebuilt. Manual dispatch has two switches: `dry_run` prints the decision table and builds nothing, `force` rebuilds everything. The decision logic has its own test: `bash .github/scripts/test-rebuild-decision.sh` (also a job in `pr-test.yml`).
 
 ### `pr-test.yml` — Pull Request CI
 
@@ -650,7 +654,7 @@ Jobs:
 - **lint** — Dockerfile linting with hadolint on all 4 Dockerfiles (uses `.hadolint.yaml`)
 - **test-rebuild-decision** — tests the decision step of the daily security update (no docker, no network)
 - **check-prep-base** — probes registry to see if a builder image exists
-- **test-build-nginx** — test-builds the nginx image (skipped if builder not available)
+- **test-build-nginx** — builds the five nginx tags of 24.04 without a push, checks each, and reports any difference to the published tags (`tests/compare-published.sh`; skipped if builder not available)
 - **smoke-test** — starts a container, verifies HTTP 200 from nginx
 - **test-webcore-enable** — builds the core image and a consumer image on top of it that switches every feature on (`tests/consumer-enable/check.sh`)
 
@@ -663,7 +667,8 @@ Jobs:
 | File | Description |
 |------|-------------|
 | `Dockerfile_prep_base` | Builds PHP from source; output is the builder image |
-| `Dockerfile_nginx` | Assembles nginx runtime image from builder |
+| `Dockerfile_nginx` | Assembles nginx runtime image from builder; one stage per published tag |
+| `docker-bake.hcl` | Builds all published nginx tags of one Ubuntu version together |
 | `Dockerfile_static` | Lightweight nginx image for SPA/static sites (no PHP) |
 | `Dockerfile_bun` | Bun.js edge runtime image |
 | `src/webcore-enable` | Switches optional features on at image build time |

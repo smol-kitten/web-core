@@ -10,17 +10,23 @@
 # Everything else is a rebuild: a missing label, a registry error, a failed package check.
 # So a changed base digest or a fixed package leads to a rebuild in the same daily run.
 #
+# The nginx tags of one Ubuntu version are one unit: they are built together and share the layers
+# of the core image. If one of them must be rebuilt, all are. They must also carry the same
+# webcore.build.id label. The package check runs only on NGINX_LEAVES, the variants that together
+# contain every package of the others; with the same build id, the others are then covered too.
+#
 # Usage:   rebuild-decision.sh            (reads the environment below; needs docker with buildx,
 #                                         and python3 to read the image config)
 #   OWNER            registry owner, images are ghcr.io/$OWNER/<name>          (required)
 #   VERSIONS         Ubuntu versions, space-separated                          (required)
 #   NGINX_VARIANTS   nginx variants, space-separated, "plain" = core image     (required)
+#   NGINX_LEAVES     variants that get the package check                       (default: all)
 #   BUN_BASE_VERSION Ubuntu version under bun:latest                           (default 24.04)
 #   FORCE            "true" = rebuild everything; reads no image config        (default false)
 #   MAX_AGE_DAYS     rebuild anything older than this                          (default 8)
 #   REGISTRY         registry host                                             (default ghcr.io)
 # Output: one "DECISION <image> <rebuild|skip> <reason>" line per image on stdout; the build
-# matrices (JSON lists) as nginx=, static=, bun= plus rebuild_count=/skip_count= in $GITHUB_OUTPUT;
+# matrices (JSON lists; nginx has one entry per Ubuntu version) as nginx=, static=, bun= plus rebuild_count=/skip_count= in $GITHUB_OUTPUT;
 # a table in $GITHUB_STEP_SUMMARY. This script never builds, pushes or deletes anything.
 #
 # Tests: .github/scripts/test-rebuild-decision.sh
@@ -70,7 +76,7 @@ registry_digest() {
   return 0
 }
 
-# image_config REF -> "<created> <webcore.base.digest> <webcore.builder.digest>" of the published
+# image_config REF -> "<created> <webcore.base.digest> <webcore.builder.digest> <webcore.build.id>" of the published
 # image ("-" for a missing value), or nothing when the image cannot be read.
 image_config() {
   docker buildx imagetools inspect "$1" --format '{{json .Image}}' 2>/dev/null | python3 -c '
@@ -79,7 +85,8 @@ d = json.load(sys.stdin)
 if "config" not in d and "created" not in d:      # index: one entry per platform
     d = d.get("linux/amd64") or next(iter(d.values()))
 labels = (d.get("config") or {}).get("Labels") or {}
-print(d.get("created") or "-", labels.get("webcore.base.digest") or "-", labels.get("webcore.builder.digest") or "-")
+print(d.get("created") or "-", labels.get("webcore.base.digest") or "-", labels.get("webcore.builder.digest") or "-",
+      labels.get("webcore.build.id") or "-")
 ' 2>/dev/null || true
 }
 
@@ -98,7 +105,7 @@ pending_upgrades() {
   else
     echo error
   fi
-  # Do not leave the pulled image in the runner's image store (19 images are about 6 GB, and a
+  # Do not leave the pulled image in the runner's image store (they are several GB, and a
   # stale copy would stay behind after every rebuild). Fails harmlessly while a container uses it.
   docker rmi "$1" >/dev/null 2>&1 || true
 }
@@ -115,6 +122,7 @@ age_days() { # ISO timestamp -> whole days since then, or nothing
 main() {
   : "${OWNER:?}" "${VERSIONS:?}" "${NGINX_VARIANTS:?}"
   local registry=${REGISTRY:-ghcr.io} force=${FORCE:-false} max_age=${MAX_AGE_DAYS:-8}
+  local leaves=${NGINX_LEAVES:-$NGINX_VARIANTS}
   local bun_base=${BUN_BASE_VERSION:-24.04}
   local prefix="$registry/$OWNER"
   local nginx="" static="" bun="" rebuilds=0 skips=0
@@ -128,54 +136,91 @@ main() {
     echo "|---|---|---|"
   } >> "$summary"
 
-  # evaluate KIND IMAGE VERSION VARIANT BASE_VERSION
+  # published IMAGE -> sets exists, created, label_base, label_builder, build_id and age
+  published() {
+    local cfg
+    exists=false created="" label_base="" label_builder="" build_id="" age=""
+    [ "$force" = "true" ] && return 0
+    cfg=$(image_config "$1")
+    [ -n "$cfg" ] || return 0
+    exists=true
+    read -r created label_base label_builder build_id <<<"$cfg"
+    age=$(age_days "$created")
+  }
+
+  # evaluate KIND IMAGE VERSION BASE_VERSION   (static and bun: one image, one decision)
   evaluate() {
-    local kind=$1 image=$2 version=$3 variant=$4 base_version=$5
-    local cur_base=${base_digest[$base_version]:-} cur_builder="n/a"
-    local base_ref="$prefix/ubuntu-base:$base_version" builder_ref=""
+    local kind=$1 image=$2 version=$3 cur_base=${base_digest[$4]:-}
+    local base_ref="$prefix/ubuntu-base:$4" verdict entry
+    local exists created label_base label_builder build_id age
     [[ $cur_base =~ ^sha256: ]] && base_ref="$prefix/ubuntu-base@$cur_base"
 
-    if [ "$kind" = "nginx" ]; then
-      cur_builder=${builder_digest[$version]:-}
-      builder_ref="$prefix/prep_base:$version"
-      # A version whose prep_base was never published cannot be built: skip it, but only when the
-      # registry says so ("not found"). A prep_base that cannot be read is no reason to skip: the
-      # decision below then says rebuild. FORCE rebuilds in every case.
-      if [ "$cur_builder" = "absent" ] && [ "$force" != "true" ]; then
-        report "$image" skip "prep_base:$version does not exist in the registry (run build.yml first)"
-        return
-      fi
-      [[ $cur_builder =~ ^sha256: ]] && builder_ref="$prefix/prep_base@$cur_builder"
-    fi
-
-    local cfg exists=false created="" label_base="" label_builder="" age="" verdict
-    if [ "$force" != "true" ]; then
-      cfg=$(image_config "$image")
-      if [ -n "$cfg" ]; then
-        exists=true
-        read -r created label_base label_builder <<<"$cfg"
-        age=$(age_days "$created")
-      fi
-    fi
-
-    verdict=$(decide "$force" "$exists" "$label_base" "$cur_base" "$label_builder" "$cur_builder" "$age" "$max_age" unchecked)
+    published "$image"
+    verdict=$(decide "$force" "$exists" "$label_base" "$cur_base" "" n/a "$age" "$max_age" unchecked)
     if [ "${verdict%% *}" = "check" ]; then
-      verdict=$(decide "$force" "$exists" "$label_base" "$cur_base" "$label_builder" "$cur_builder" "$age" "$max_age" "$(pending_upgrades "$image")")
+      verdict=$(decide "$force" "$exists" "$label_base" "$cur_base" "" n/a "$age" "$max_age" "$(pending_upgrades "$image")")
     fi
     report "$image" "${verdict%% *}" "${verdict#* }"
+    [ "${verdict%% *}" = "rebuild" ] || return 0
 
-    if [ "${verdict%% *}" = "rebuild" ]; then
-      # Tags and digests only ([A-Za-z0-9._:/@-]), so plain string assembly is valid JSON.
-      local entry
-      entry=$(printf '{"version":"%s","variant":"%s","tag":"%s","base_ref":"%s","base_digest":"%s","builder_ref":"%s","builder_digest":"%s"}' \
-                "$version" "$variant" "$image" "$base_ref" "$(digest_or_unknown "$cur_base")" "$builder_ref" "$(digest_or_unknown "$cur_builder")")
-      case $kind in
-        nginx)  nginx="${nginx:+$nginx,}$entry" ;;
-        static) static="${static:+$static,}$entry" ;;
-        bun)    bun="${bun:+$bun,}$entry" ;;
-      esac
-    fi
+    # Tags and digests only ([A-Za-z0-9._:/@-]), so plain string assembly is valid JSON.
+    entry=$(printf '{"version":"%s","tag":"%s","base_ref":"%s","base_digest":"%s"}' \
+              "$version" "$image" "$base_ref" "$(digest_or_unknown "$cur_base")")
+    case $kind in
+      static) static="${static:+$static,}$entry" ;;
+      bun)    bun="${bun:+$bun,}$entry" ;;
+    esac
   }
+
+  # evaluate_nginx VERSION   (all nginx tags of the version: one decision)
+  evaluate_nginx() {
+    local version=$1 cur_base=${base_digest[$1]:-} cur_builder=${builder_digest[$1]:-}
+    local base_ref="$prefix/ubuntu-base:$1" builder_ref="$prefix/prep_base:$1"
+    local variant image verdict entry why="" first_id=""
+    local exists created label_base label_builder build_id age
+    [[ $cur_base =~ ^sha256: ]] && base_ref="$prefix/ubuntu-base@$cur_base"
+    [[ $cur_builder =~ ^sha256: ]] && builder_ref="$prefix/prep_base@$cur_builder"
+
+    # A version whose prep_base was never published cannot be built: skip it, but only when the
+    # registry says so ("not found"). A prep_base that cannot be read is no reason to skip: the
+    # decision below then says rebuild. FORCE rebuilds in every case.
+    if [ "$cur_builder" = "absent" ] && [ "$force" != "true" ]; then
+      for variant in $NGINX_VARIANTS; do
+        report "$(nginx_tag "$version" "$variant")" skip "prep_base:$version does not exist in the registry (run build.yml first)"
+      done
+      return 0
+    fi
+
+    # Labels and age first (registry lookups only), then the package check, which pulls an image.
+    for variant in $NGINX_VARIANTS; do
+      image=$(nginx_tag "$version" "$variant")
+      published "$image"
+      verdict=$(decide "$force" "$exists" "$label_base" "$cur_base" "$label_builder" "$cur_builder" "$age" "$max_age" unchecked)
+      if [ "${verdict%% *}" = "rebuild" ]; then why="$variant: ${verdict#* }"; break; fi
+      [ -n "$first_id" ] || first_id=$build_id
+      if [ "$build_id" = "-" ] || [ "$build_id" != "$first_id" ]; then
+        why="$variant: not from the same build as the other tags (webcore.build.id)"; break
+      fi
+    done
+    if [ -z "$why" ]; then
+      for variant in $leaves; do
+        verdict=$(decide false true "$cur_base" "$cur_base" "$cur_builder" "$cur_builder" 0 "$max_age" \
+                    "$(pending_upgrades "$(nginx_tag "$version" "$variant")")")
+        if [ "${verdict%% *}" = "rebuild" ]; then why="$variant: ${verdict#* }"; break; fi
+      done
+    fi
+
+    for variant in $NGINX_VARIANTS; do
+      if [ -n "$why" ]; then report "$(nginx_tag "$version" "$variant")" rebuild "$why"
+      else report "$(nginx_tag "$version" "$variant")" skip "base digests unchanged, no package upgrade pending"; fi
+    done
+    [ -n "$why" ] || return 0
+    entry=$(printf '{"version":"%s","base_ref":"%s","base_digest":"%s","builder_ref":"%s","builder_digest":"%s"}' \
+              "$version" "$base_ref" "$(digest_or_unknown "$cur_base")" "$builder_ref" "$(digest_or_unknown "$cur_builder")")
+    nginx="${nginx:+$nginx,}$entry"
+  }
+
+  nginx_tag() { if [ "$2" = "plain" ]; then echo "$prefix/nginx:$1"; else echo "$prefix/nginx:$1-$2"; fi; }
 
   report() { # IMAGE DECISION REASON
     echo "DECISION $1 $2 $3"
@@ -183,7 +228,7 @@ main() {
     if [ "$2" = "rebuild" ]; then rebuilds=$((rebuilds + 1)); else skips=$((skips + 1)); fi
   }
 
-  local version variant suffix
+  local version
   for version in $VERSIONS; do
     base_digest[$version]=$(registry_digest "$prefix/ubuntu-base:$version")
     builder_digest[$version]=$(registry_digest "$prefix/prep_base:$version")
@@ -191,13 +236,10 @@ main() {
   [ -n "${base_digest[$bun_base]+x}" ] || base_digest[$bun_base]=$(registry_digest "$prefix/ubuntu-base:$bun_base")
 
   for version in $VERSIONS; do
-    for variant in $NGINX_VARIANTS; do
-      suffix=""; [ "$variant" != "plain" ] && suffix="-$variant"
-      evaluate nginx "$prefix/nginx:$version$suffix" "$version" "$variant" "$version"
-    done
-    evaluate static "$prefix/static:$version" "$version" "" "$version"
+    evaluate_nginx "$version"
+    evaluate static "$prefix/static:$version" "$version" "$version"
   done
-  evaluate bun "$prefix/bun:latest" "$bun_base" "" "$bun_base"
+  evaluate bun "$prefix/bun:latest" "$bun_base" "$bun_base"
 
   {
     echo

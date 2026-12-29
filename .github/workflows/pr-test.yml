@@ -1,5 +1,5 @@
 # PR test pipeline — runs on every pull request targeting main.
-# Fast checks only: Dockerfile linting + a single no-push runtime build
+# Fast checks only: Dockerfile linting + no-push runtime builds
 # using the existing prep_base from the registry.  Does NOT push anything.
 
 name: PR Test
@@ -95,24 +95,19 @@ jobs:
           fi
 
   # ------------------------------------------------------------------
-  # Test runtime build (nginx + imagick, Ubuntu 24.04, no push)
-  # Uses the already-built prep_base from the registry so this is fast.
+  # Build the published nginx tags of 24.04 as CI does (docker-bake.hcl), without a push, and check
+  # each one. Then compare each with the published tag: packages, features, start command.
   # ------------------------------------------------------------------
   test-build-nginx:
     runs-on: self-hosted
     needs: check-prep-base
     if: needs.check-prep-base.outputs.available == 'true'
+    env:
+      VERSION: "24.04"
+      REPO: ghcr.io/${{ github.repository_owner }}
+      LOCAL: webcore-pr-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v7
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-        # Cap the buildkit container at 2 CPUs. It is a sibling of the runner (via docker.sock), so the
-        # runner's own --cpus limit doesn't reach it; uncapped, make -j$(nproc) took all of n4 (2026-11-01).
-        with:
-          driver-opts: |
-            cpu-quota=200000
-            cpu-period=100000
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -121,20 +116,33 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build nginx runtime image (no push)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile_nginx
-          push: false
-          build-args: |
-            BUILDER_IMAGE=ghcr.io/${{ github.repository_owner }}/prep_base:24.04
-            UBUNTU_IMAGE=ghcr.io/${{ github.repository_owner }}/ubuntu-base:24.04
-            INSTALL_IMAGICK=true
-            INSTALL_REDIS=false
-            INSTALL_MEMCACHED=false
-            INSTALL_SSH2=false
-            INSTALL_CRON=false
+      - name: The tag list is the same in docker-bake.hcl and the daily check
+        run: |
+          bake=$(docker buildx bake -f docker-bake.hcl --print | python3 -c 'import json,sys; print(*sorted("plain" if t == "core" else t for t in json.load(sys.stdin)["target"]))')
+          daily=$(sed -n "s/^ *NGINX_VARIANTS: '\(.*\)'/\1/p" .github/workflows/security-update.yml | tr ' ' '\n' | sort | xargs)
+          echo "bake:  $bake"; echo "daily: $daily"
+          [ -n "$bake" ] && [ "$bake" = "$daily" ]
+
+      # The "default" builder (docker driver) keeps the images in the runner's store without a copy
+      # per tag. It has no CPU cap, but this build is package installs only (PHP is compiled already).
+      - name: Build all nginx tags (no push)
+        run: |
+          docker buildx bake --builder default -f docker-bake.hcl --pull --progress plain \
+            $(for v in core cron imagick imagick-cron redis-memcached-cron; do echo "--set $v.tags=$LOCAL:$v"; done)
+
+      - name: Check each tag
+        run: |
+          for v in core cron imagick imagick-cron redis-memcached-cron; do
+            bash .github/scripts/verify-nginx-tag.sh "$LOCAL:$v" "$v"
+          done
+
+      # A difference is only reported: a pull request may change the images on purpose.
+      - name: Compare with the published tags
+        run: bash tests/compare-published.sh "$LOCAL" "$REPO/nginx:$VERSION"
+
+      - name: Remove the test images
+        if: always()
+        run: docker images -q "$LOCAL" | sort -u | xargs -r docker rmi -f >/dev/null 2>&1 || true
 
   # ------------------------------------------------------------------
   # Smoke test: start a container and verify PHP-FPM + nginx respond

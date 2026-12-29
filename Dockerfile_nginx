@@ -2,18 +2,24 @@
 # Pulls compiled PHP from a prep_base builder image and creates a minimal
 # nginx runtime with only the required runtime libraries.
 #
-# With every INSTALL_* argument false this is the core image (nginx:<version>). It carries the
-# compiled imagick, ssh2, redis and memcached extension files but loads none of them. A consumer
-# switches features on in its own Dockerfile:
+# Stages:
+#   core      the core image, nginx:<version>. It carries the compiled imagick, ssh2, redis and
+#             memcached extension files but loads none of them.
+#   cron, imagick, imagick-cron, redis-memcached-cron
+#             the variant tags that are still published: core plus one webcore-enable layer.
+#             docker-bake.hcl builds core and these together, so they share every core layer.
+#   custom    (last stage, so the default of a plain "docker build") core plus the features that
+#             the INSTALL_* arguments name.
+#
+# A consumer switches features on in its own Dockerfile, with the same command:
 #
 #   FROM ghcr.io/smol-kitten/nginx:26.04
 #   RUN webcore-enable imagick cron
 #
-# The INSTALL_* arguments call the same command, for the variant tags that are still published.
-#
 # Build args:
 #   BUILDER_IMAGE      - prep_base image with compiled PHP (required)
 #   UBUNTU_IMAGE       - Ubuntu base image from GHCR mirror (default ghcr.io/smol-kitten/ubuntu-base:24.04)
+# Only for the custom stage:
 #   INSTALL_IMAGICK    - enable the imagick extension (default true)
 #   INSTALL_SSH2       - enable the ssh2 extension (default false)
 #   INSTALL_REDIS      - enable the redis extension (default false)
@@ -24,17 +30,11 @@ ARG BUILDER_IMAGE=ghcr.io/smol-kitten/prep_base:24.04
 ARG UBUNTU_IMAGE=ghcr.io/smol-kitten/ubuntu-base:24.04
 FROM ${BUILDER_IMAGE} AS builder
 
-# --- Clean Runtime Stage ---
-FROM ${UBUNTU_IMAGE}
+# --- Clean Runtime Stage: the core image ---
+FROM ${UBUNTU_IMAGE} AS core
 
 # Use bash with pipefail so pipe errors in RUN commands are caught
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-
-ARG INSTALL_IMAGICK=true
-ARG INSTALL_SSH2=false
-ARG INSTALL_REDIS=false
-ARG INSTALL_MEMCACHED=false
-ARG INSTALL_CRON=false
 
 # Security: upgrade pre-installed packages, then add only runtime deps (no build tools)
 RUN apt-get update && \
@@ -87,21 +87,15 @@ RUN ln -sf /usr/local/php8.4/bin/php        /usr/local/bin/php && \
 
 # Optional features. The extension files (.so) stay in the image, switched off: prep_base ships
 # an .ini per extension, and those are removed here. webcore-enable installs the runtime packages
-# of a feature, writes its .ini and checks that PHP loads it; a consumer runs the same command.
+# of a feature, writes its .ini and checks that PHP loads it. The stages at the end of this file
+# and the consumers run the same command.
 COPY src/webcore-enable /usr/local/bin/webcore-enable
 COPY src/webcore-apt    /usr/local/bin/webcore-apt
 RUN chmod +x /usr/local/bin/webcore-enable /usr/local/bin/webcore-apt && \
     rm -f /usr/local/php8.4/etc/conf.d/20-imagick.ini \
           /usr/local/php8.4/etc/conf.d/20-ssh2.ini \
           /usr/local/php8.4/etc/conf.d/20-redis.ini \
-          /usr/local/php8.4/etc/conf.d/20-memcached.ini && \
-    FEATURES="" && \
-    if [ "$INSTALL_IMAGICK" = "true" ];   then FEATURES="$FEATURES imagick"; fi && \
-    if [ "$INSTALL_SSH2" = "true" ];      then FEATURES="$FEATURES ssh2"; fi && \
-    if [ "$INSTALL_REDIS" = "true" ];     then FEATURES="$FEATURES redis"; fi && \
-    if [ "$INSTALL_MEMCACHED" = "true" ]; then FEATURES="$FEATURES memcached"; fi && \
-    if [ "$INSTALL_CRON" = "true" ];      then FEATURES="$FEATURES cron"; fi && \
-    if [ -n "$FEATURES" ]; then webcore-enable $FEATURES; fi
+          /usr/local/php8.4/etc/conf.d/20-memcached.ini
 
 # Enable PHP-FPM status page (needed by health worker + telemetry)
 RUN sed -i 's/;pm.status_path = .*/pm.status_path = \/php-fpm-status/' \
@@ -134,3 +128,33 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 WORKDIR /var/www/html
 
 CMD ["/docker-entrypoint.sh"]
+
+# --- Published variant tags: core plus one small layer each ---
+FROM core AS cron
+RUN webcore-enable cron
+
+FROM core AS imagick
+RUN webcore-enable imagick
+
+FROM imagick AS imagick-cron
+RUN webcore-enable cron
+
+FROM core AS redis-memcached-cron
+RUN webcore-enable redis memcached cron
+
+# --- Default stage: features by build argument ---
+FROM core AS custom
+
+ARG INSTALL_IMAGICK=true
+ARG INSTALL_SSH2=false
+ARG INSTALL_REDIS=false
+ARG INSTALL_MEMCACHED=false
+ARG INSTALL_CRON=false
+
+RUN FEATURES="" && \
+    if [ "$INSTALL_IMAGICK" = "true" ];   then FEATURES="$FEATURES imagick"; fi && \
+    if [ "$INSTALL_SSH2" = "true" ];      then FEATURES="$FEATURES ssh2"; fi && \
+    if [ "$INSTALL_REDIS" = "true" ];     then FEATURES="$FEATURES redis"; fi && \
+    if [ "$INSTALL_MEMCACHED" = "true" ]; then FEATURES="$FEATURES memcached"; fi && \
+    if [ "$INSTALL_CRON" = "true" ];      then FEATURES="$FEATURES cron"; fi && \
+    if [ -n "$FEATURES" ]; then webcore-enable $FEATURES; fi
