@@ -45,7 +45,7 @@ Docker Hub ──[monthly]──▶ ubuntu-base (GHCR mirror)
 
 - **Monthly** (`monthly-base.yml`): mirrors `ubuntu:24.04`, `25.10`, `26.04` to `ghcr.io/smol-kitten/ubuntu-base`. This is the only point that touches Docker Hub.
 - **Weekly** (`build.yml`, Sunday 04:00 UTC): compiles PHP from source using the ubuntu-base mirror; builds the core images and the legacy variant tags.
-- **Daily** (`security-update.yml`, 02:00 UTC): rebuilds runtime images from the GHCR ubuntu-base to apply OS-level apt patches within 24 hours, without re-compiling PHP.
+- **Daily** (`security-update.yml`, 04:20 UTC): rebuilds runtime images from the GHCR ubuntu-base to apply OS-level apt patches within 24 hours, without re-compiling PHP.
 
 ## Build Pipeline
 
@@ -630,9 +630,17 @@ Triggers: push to `main` that changes a build input (`Dockerfile_prep_base`, `_n
 
 ### `security-update.yml` — Daily OS Patch
 
-Triggers: daily 02:00 UTC, manual dispatch.
+Triggers: daily 04:20 UTC, manual dispatch.
 
 Rebuilds runtime images using the ubuntu-base GHCR mirror so OS-level security patches are applied within 24 hours without recompiling PHP. Runs Trivy scan after.
+
+It compares first and builds after. The `decide` job (`.github/scripts/rebuild-decision.sh`) checks every published image and rebuilds it when one of these holds:
+
+- its `ubuntu-base` or `prep_base` digest is not the one it was built on (labels `webcore.base.digest`, `webcore.builder.digest`),
+- `apt-get dist-upgrade` inside the published image would install or upgrade a package,
+- it is older than 8 days, has no digest labels, or a check fails.
+
+An image is skipped only when every check passes. If the decision step itself fails, all images are rebuilt. Manual dispatch has two switches: `dry_run` prints the decision table and builds nothing, `force` rebuilds everything. The decision logic has its own test: `bash .github/scripts/test-rebuild-decision.sh` (also a job in `pr-test.yml`).
 
 ### `pr-test.yml` — Pull Request CI
 
@@ -640,6 +648,7 @@ Triggers: pull requests to `main`, manual dispatch.
 
 Jobs:
 - **lint** — Dockerfile linting with hadolint on all 4 Dockerfiles (uses `.hadolint.yaml`)
+- **test-rebuild-decision** — tests the decision step of the daily security update (no docker, no network)
 - **check-prep-base** — probes registry to see if a builder image exists
 - **test-build-nginx** — test-builds the nginx image (skipped if builder not available)
 - **smoke-test** — starts a container, verifies HTTP 200 from nginx
